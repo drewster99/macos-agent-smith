@@ -507,12 +507,20 @@ private struct TaskCostDetailWindowTagger: NSViewRepresentable {
 ///
 /// Uses `@SceneStorage` so each window "remembers" which session it's showing across
 /// app restarts (macOS handles scene restoration for WindowGroups automatically).
+///
+/// Scene storage is only the persisted copy. The view tree reads `sessionID`, which is `@State`,
+/// because a `MainView` first installed by an update that a scene-storage write triggered has dead
+/// `@State`: its values change but nothing bound to them redraws, so its sheets never present.
+/// That is what made New Task and Orchestration Overrides do nothing in every session window
+/// opened after launch. `SceneStorageBoundaryGuardTests` holds the boundary.
 struct SessionScene: View {
     @Bindable var shared: SharedAppState
     @Bindable var sessionManager: SessionManager
     @Environment(\.openWindow) private var openWindow
 
     @SceneStorage("sessionID") private var sessionIDString: String = ""
+    /// The session this window shows. Written only by `adopt(_:)`.
+    @State private var sessionID: UUID?
     @State private var bootstrapped = false
     @State private var showRenameSheet = false
     @State private var renameDraft = ""
@@ -633,7 +641,7 @@ struct SessionScene: View {
             case .deleted(let replacement):
                 if let replacement {
                     // This was the LAST session — adopt the freshly-minted one in THIS window.
-                    sessionIDString = replacement.id.uuidString
+                    adopt(replacement.id)
                 } else {
                     closeSessionWindow(id)
                 }
@@ -652,8 +660,14 @@ struct SessionScene: View {
     }
 
     private var resolvedID: UUID? {
-        guard let uuid = UUID(uuidString: sessionIDString) else { return nil }
-        return sessionManager.sessions.contains(where: { $0.id == uuid }) ? uuid : nil
+        guard let sessionID else { return nil }
+        return sessionManager.sessions.contains(where: { $0.id == sessionID }) ? sessionID : nil
+    }
+
+    /// Binds this window to a session and records it for the next launch.
+    private func adopt(_ id: UUID) {
+        sessionID = id
+        sessionIDString = id.uuidString
     }
 
     private func bootstrapIfNeeded() async {
@@ -662,22 +676,26 @@ struct SessionScene: View {
         await shared.loadPersistedState()
         await sessionManager.loadSessions()
 
-        // If the command-triggered path stashed session IDs, adopt the next one.
-        if sessionIDString.isEmpty, !pendingNewSessionIDs.isEmpty {
+        // A restored window resumes its session if that session still exists. A fresh window
+        // takes the session the command-triggered path stashed for it.
+        let stored = sessionIDString
+        var chosen = UUID(uuidString: stored).flatMap { id in
+            sessionManager.sessions.contains(where: { $0.id == id }) ? id : nil
+        }
+        if stored.isEmpty, !pendingNewSessionIDs.isEmpty {
             let pending = pendingNewSessionIDs.removeFirst()
             if sessionManager.sessions.contains(where: { $0.id == pending }) {
-                sessionIDString = pending.uuidString
+                chosen = pending
             }
         }
 
         // If no valid session ID is set for this window, pick one.
-        if resolvedID == nil {
-            if let first = sessionManager.sessions.first {
-                sessionIDString = first.id.uuidString
-            } else {
-                let session = await sessionManager.createSession(name: "Default")
-                sessionIDString = session.id.uuidString
-            }
+        if let chosen {
+            adopt(chosen)
+        } else if let first = sessionManager.sessions.first {
+            adopt(first.id)
+        } else {
+            adopt(await sessionManager.createSession(name: "Default").id)
         }
 
         bootstrapped = true
@@ -685,7 +703,7 @@ struct SessionScene: View {
 
     private func createAndAdoptSession() async {
         let session = await sessionManager.createSession(templateSessionID: shared.focusedSessionID)
-        sessionIDString = session.id.uuidString
+        adopt(session.id)
     }
 }
 
