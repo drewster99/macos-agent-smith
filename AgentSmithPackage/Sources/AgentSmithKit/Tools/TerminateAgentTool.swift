@@ -57,7 +57,7 @@ struct TerminateAgentTool: AgentTool {
             return .failure("The live assignee resolved for task \(taskIDString) is not a Brown worker; no agent was terminated.")
         }
 
-        let success = await context.terminateAgent(workerID, context.agentID)
+        let success = await context.stopWorker(workerID, context.agentID)
         if success {
             // `terminateAgent` owns agent teardown and deliberately does not impose a task
             // disposition: UI pause/stop flows use the same callback and choose their own state.

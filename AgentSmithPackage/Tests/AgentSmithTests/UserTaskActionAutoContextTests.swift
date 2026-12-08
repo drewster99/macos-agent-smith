@@ -53,6 +53,7 @@ struct UserTaskActionAutoContextTests {
             .paused: "paused", .stopped: "stopped", .deleted: "deleted",
             .retryRequested: "retry_requested", .runAgainRequested: "run_again_requested",
             .undeleted: "undeleted", .deferredForCapacity: "deferred_for_capacity",
+            .helpAnswered: "help_answered",
         ]
         #expect(Set(UserTaskAction.allCases) == Set(expected.keys), "a new case must be pinned here")
         for (action, raw) in expected {

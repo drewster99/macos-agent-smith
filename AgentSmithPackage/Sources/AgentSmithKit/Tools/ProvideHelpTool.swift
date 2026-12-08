@@ -23,6 +23,10 @@ struct ProvideHelpTool: AgentTool {
                 "type": .string("string"),
                 "description": .string("The UUID of the task Brown requested help on.")
             ]),
+            "request_revision": .dictionary([
+                "type": .string("integer"),
+                "description": .string("When relaying an answer from the app, copy the request_revision supplied with that answer.")
+            ]),
             "response": .dictionary([
                 "type": .string("string"),
                 "description": .string("Your answer to Brown's blocker — the information, decision, or clarification needed to proceed. Be specific and complete.")
@@ -55,11 +59,18 @@ struct ProvideHelpTool: AgentTool {
         guard let task = await context.taskStore.task(id: taskID) else {
             return .failure("Task not found: \(taskIDString)")
         }
-        guard task.helpRequest != nil else {
+        guard task.status == .awaitingHelp, task.helpRequest != nil else {
             return .failure("""
                 Task '\(task.title)' is not a help request. `provide_help` only answers a blocker \
                 Brown raised via `request_help`. Completed work is judged by acceptance validation, not you.
                 """)
+        }
+
+        if arguments["request_revision"] != nil {
+            guard case .value(let revision) = ToolArguments.strictOptionalInt(arguments, "request_revision"),
+                  revision == task.statusRevision else {
+                return .failure("This answer is for a different help request. Ask for an answer to the current question.")
+            }
         }
 
         // Secure the worker BEFORE consuming the help request or flipping status — otherwise a spawn
@@ -79,7 +90,6 @@ struct ProvideHelpTool: AgentTool {
             return .failure("Couldn't resume this task: the worker's model '\(outage.modelID)' can't be used (\(outage.kind.displayDescription)). The task stays parked awaiting help, with its help request intact; answer again once the user has changed the worker's model.")
         }
         if brownID == nil, let newBrownID = await context.spawnBrown(task) {
-            await context.taskStore.assignAgent(taskID: taskID, agentID: newBrownID)
             brownID = newBrownID
             brownWasSpawned = true
         }
@@ -90,8 +100,6 @@ struct ProvideHelpTool: AgentTool {
         guard let brownID else {
             return .failure("Couldn't spawn a Brown to resume this task — worker slots may all be busy, or a provider is misconfigured. The task stays parked awaiting help; try again once a slot frees.")
         }
-        await context.taskStore.clearHelpRequest(id: taskID)
-        await context.taskStore.updateStatus(id: taskID, status: .running, cause: .helpProvided)
 
         let content: String
         var briefingMissing = false
@@ -110,6 +118,10 @@ struct ProvideHelpTool: AgentTool {
             content = "Response to your help request on task '\(task.title)':\n\n\(trimmedResponse)"
         }
 
+        guard await context.taskStore.resumeAfterHelp(for: task, workerID: brownID, newlySpawned: brownWasSpawned) else {
+            if brownWasSpawned { _ = await context.terminateAgent(brownID, context.agentID) }
+            return .failure("The request or its worker changed while preparing the answer. The answer was not delivered.")
+        }
         await context.post(ChannelMessage(
             sender: .agent(context.agentRole),
             recipientID: brownID,

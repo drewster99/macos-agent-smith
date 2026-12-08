@@ -1795,6 +1795,12 @@ public actor TaskStore {
             task.awaitingReviewParkedAt = nil
             task.validationBlockedReason = nil
         }
+        // Leaving a help park ends it: the request describes nothing any more. Without this, a task
+        // the user Stopped while awaiting help would keep a `helpRequest`, so a later `provide_help`
+        // would try to "answer" a task that is no longer waiting.
+        if from == .awaitingHelp {
+            task.helpRequest = nil
+        }
         if newStatus == .running && task.startedAt == nil {
             task.startedAt = now
         }
@@ -3056,6 +3062,7 @@ public actor TaskStore {
     @discardableResult
     public func requestHelp(id: UUID, request: String) -> Bool {
         guard var task = tasks[id] else { return false }
+        if task.status == .awaitingHelp { return task.helpRequest == request }
         let change = changeStatus(of: &task, to: .awaitingHelp, cause: .helpRequested)
         if case .refused = change { return false }
         task.helpRequest = request
@@ -3064,6 +3071,23 @@ public actor TaskStore {
         didMutate()
         if case .applied(let transition) = change { publish(transition) }
         return true
+    }
+
+    /// Claims the question that was displayed, after worker preparation has finished.
+    /// Binding a new worker and resuming in one actor turn keeps Stop from missing that worker.
+    func resumeAfterHelp(for request: AgentTask, workerID: UUID, newlySpawned: Bool) -> Bool {
+        guard let task = tasks[request.id], task.status == .awaitingHelp,
+              task.statusRevision == request.statusRevision, task.helpRequest == request.helpRequest,
+              task.helpRequest != nil, newlySpawned || task.assigneeIDs.contains(workerID) else { return false }
+        if newlySpawned { assignAgent(taskID: task.id, agentID: workerID) }
+        return applyStatus(id: task.id, to: .running, cause: .helpProvided)
+    }
+
+    /// Withdraws only the question the user confirmed in the sheet.
+    public func stopHelpRequest(_ request: AgentTask) -> Bool {
+        guard let current = tasks[request.id], current.status == .awaitingHelp,
+              current.statusRevision == request.statusRevision else { return false }
+        return applyStatus(id: request.id, to: .interrupted, cause: .userStopped)
     }
 
     /// Clears a task's pending help request. Called when Smith answers via `provide_help`

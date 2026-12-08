@@ -21,6 +21,9 @@ public enum UserTaskAction: String, Codable, Sendable, Hashable, CaseIterable {
     /// The user lowered the worker capacity; this task's worker was stopped and the task will
     /// resume automatically when a slot frees.
     case deferredForCapacity = "deferred_for_capacity"
+    /// The user answered a task's help request from the app; Smith is asked to relay it with
+    /// `provide_help` (the only path that resumes a help park).
+    case helpAnswered = "help_answered"
 }
 
 public extension AnyCodable {

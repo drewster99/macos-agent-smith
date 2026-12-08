@@ -2060,14 +2060,49 @@ final class AppViewModel {
         await runtime?.terminateTaskAgents(taskID: id)
         let afterTerm = Date()
         stopLogger.notice("VM.stopTask after terminateTaskAgents task=\(slug, privacy: .public) elapsedMs=\(Int(afterTerm.timeIntervalSince(entry) * 1000), privacy: .public)")
-        // CAS: only interrupt a task that's actually working — don't clobber a terminal status
-        // if it finished in the click window.
         guard await taskStore?.updateStatus(id: id, to: .interrupted, ifCurrentlyIn: [.running, .validating], cause: .userStopped) == true else {
             stopLogger.notice("VM.stopTask task=\(slug, privacy: .public) not in a stoppable state — skipped")
             return
         }
         await notifySmithTaskStateChanged(.stopped, taskID: id, title: title, message: "The user stopped this task. Brown has been stopped and is no longer working on it. Do not wait for it or treat it as in progress.")
         stopLogger.notice("VM.stopTask exit task=\(slug, privacy: .public) totalMs=\(Int(Date().timeIntervalSince(entry) * 1000), privacy: .public)")
+    }
+
+    /// A confirmation belongs to the question the user saw, including after a relaunch.
+    func stopHelpRequest(_ request: AgentTask) async {
+        let stopped: Bool
+        if let runtime {
+            stopped = await runtime.stopHelpRequest(request)
+        } else {
+            stopped = await taskStore?.stopHelpRequest(request) == true
+        }
+        guard stopped else {
+            taskActionError = "The task has moved on from this help request."
+            return
+        }
+        await notifySmithTaskStateChanged(.stopped, taskID: request.id, title: request.title,
+            message: "The user withdrew this help request and stopped the task. Do not answer the withdrawn request.")
+    }
+
+    /// Returns a message for the answer sheet when the draft could not be handed to Smith.
+    func answerHelpRequest(_ request: AgentTask, answer: String) async -> String? {
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Enter an answer first." }
+        guard let current = await taskStore?.task(id: request.id),
+              current.status == .awaitingHelp, let question = current.helpRequest,
+              current.statusRevision == request.statusRevision, current.helpRequest == request.helpRequest else {
+            return "This question has changed or was withdrawn. Reopen the task to see its current status."
+        }
+        let delivered = await runtime?.notifySmithOfUserTaskAction(
+            .helpAnswered, taskID: request.id, text: """
+            The user answered the following help request on “\(request.title)”.
+            Relay their answer with `provide_help` using task_id \(request.id.uuidString) and request_revision \(request.statusRevision).
+            If the question has changed, ask the user about the new question.
+            Question: \(question)
+            User's answer: \(trimmed)
+            """
+        ) ?? false
+        return delivered ? nil : "Agent Smith is offline. Start the session and try again."
     }
 
     func retryTask(_ task: AgentTask) async {
@@ -2098,7 +2133,7 @@ final class AppViewModel {
             return .resume
         case .deleted:
             return shared.deletedTasks.contains { $0.id == taskID } ? .undelete : nil
-        case .retryRequested, .runAgainRequested, .undeleted, .deferredForCapacity:
+        case .retryRequested, .runAgainRequested, .undeleted, .deferredForCapacity, .helpAnswered:
             return nil
         }
     }

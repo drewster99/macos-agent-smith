@@ -5800,6 +5800,10 @@ public actor OrchestrationRuntime {
         // The same two bindings `liveWorkerID(taskID:)` reads — the handle's task stamp and the
         // task's assignment. Every spawn stamps the handle, so they agree; matching both keeps a
         // worker bound only one way from surviving its own task's respawn.
+        if task.status == .awaitingHelp {
+            guard let current = await taskStore.task(id: task.id), current.status == .awaitingHelp,
+                  current.statusRevision == task.statusRevision, liveWorkerID(for: current) == nil else { return nil }
+        }
         let sameTaskWorkers = supervisor.handles(role: .brown).filter {
             $0.taskID == task.id || task.assigneeIDs.contains($0.id)
         }
@@ -6314,6 +6318,15 @@ public actor OrchestrationRuntime {
         }.value
     }
 
+    /// Serializes withdrawal and worker teardown with later starts of the same task.
+    public func stopHelpRequest(_ request: AgentTask) async -> Bool {
+        await enqueueDeliberateStop(.task(request.id, request)) { [weak self] in
+            guard let self, await self.taskStore.stopHelpRequest(request) else { return false }
+            await self.performTerminateTaskAgents(taskID: request.id)
+            return true
+        }.value
+    }
+
     private func performTerminateTaskAgents(taskID: UUID) async {
         let taskSlug = taskID.uuidString.prefix(8)
         let entryStart = Date()
@@ -6679,6 +6692,9 @@ public actor OrchestrationRuntime {
                 return workerID
             },
             terminateAgent: { [weak self] id, callerID in
+                await self?.terminateAgent(id: id, callerID: callerID) ?? false
+            },
+            stopWorker: { [weak self] id, callerID in
                 guard let self else { return false }
                 // Smith's `terminate_agent`, the one tool that ends a worker: a deliberate stop.
                 return await self.stopWorker(id: id, callerID: callerID)

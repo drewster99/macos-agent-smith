@@ -558,6 +558,22 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
             self == .starting || self == .running || self == .paused || self == .awaitingReview || self == .awaitingHelp || self == .validating
         }
 
+        /// Whether a task in this status is doing work RIGHT NOW, so a live-ticking elapsed clock is
+        /// honest. Narrower than `isInProgress`: a paused task or one parked on a review or a help
+        /// request is still "in progress" (it can't be archived or deleted) but nothing is working on
+        /// it — and after a relaunch it may have no worker at all. A clock counting up from
+        /// `startedAt` on such a row reads as "busy for 139 hours" when it has been waiting.
+        public var showsLiveElapsed: Bool {
+            self == .starting || self == .running || self == .validating
+        }
+
+        /// Whether the user may Stop a task in this status from the app (→ `.interrupted`, cause
+        /// `.userStopped`). The single list read by both the transition matrix and the UI, so a Stop
+        /// control is shown exactly when the store will honor it. `.awaitingHelp` is included: a task
+        /// parked on a help request — notably one restored after a relaunch with no worker left — must
+        /// not be a dead end the user can only wait on.
+        public static let userStoppable: Set<Status> = [.running, .validating, .awaitingHelp]
+
         /// Whether this status is a terminal outcome — the task's `UsageRecord`s
         /// won't grow further. Used by the inspector cost-load path to decide
         /// when to refresh a task's cached cost (terminal tasks only need one

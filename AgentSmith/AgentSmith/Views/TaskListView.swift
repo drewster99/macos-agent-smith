@@ -462,6 +462,8 @@ struct TaskRowButton: View {
     @State private var templateRunInputTask: AgentTask?
     @State private var taskEditorTask: AgentTask?
     @State private var sendBackTask: AgentTask?
+    @State private var helpAnswerTask: AgentTask?
+    @State private var stopConfirmTask: AgentTask?
 
     var body: some View {
         Button(action: {
@@ -474,7 +476,7 @@ struct TaskRowButton: View {
                 disclosure: disclosure,
                 indent: indent,
                 viewModel: viewModel,
-                onStartRunnableTask: startRunnableTask
+                onStartRunnableTask: startRunnableTask, onAnswerHelp: { helpAnswerTask = $0 }
             )
             .contentShape(Rectangle())
         })
@@ -485,8 +487,8 @@ struct TaskRowButton: View {
         // "Open Details" is also on the context menu.
         .simultaneousGesture(TapGesture(count: 2).onEnded { openTaskDetail() })
         .contextMenu { contextMenu(task: task, style: style, viewModel: viewModel) }
-        .modifier(TaskRowSheets(viewModel: viewModel, templateRunInputTask: $templateRunInputTask,
-                                taskEditorTask: $taskEditorTask, sendBackTask: $sendBackTask))
+        .modifier(TaskRowSheets(viewModel: viewModel, templateRunInputTask: $templateRunInputTask, taskEditorTask: $taskEditorTask,
+                                sendBackTask: $sendBackTask, helpAnswerTask: $helpAnswerTask, stopConfirmTask: $stopConfirmTask))
     }
 
     /// Opens the standalone Task Detail window for this row's task (single-click now selects instead).
@@ -630,7 +632,16 @@ struct TaskRowButton: View {
         case .awaitingReview:
             escalationMenu(task: task, viewModel: viewModel)
         case .awaitingHelp:
-            EmptyView()
+            // A help park — after a relaunch, with no worker alive — used to offer NOTHING here,
+            // leaving the row a dead end. Answer routes through Smith (`provide_help` is the only
+            // resume path); Stop is an explicit, confirmed user action.
+            Button(action: { helpAnswerTask = task }, label: {
+                Label("Answer Help Request…", systemImage: "lifepreserver")
+            })
+            Divider()
+            Button(role: .destructive, action: { stopConfirmTask = task }, label: {
+                Label("Stop Task…", systemImage: "stop.fill")
+            })
 
         case .pending, .paused, .interrupted:
             Button(action: { startRunnableTask(task) }, label: {
@@ -694,15 +705,18 @@ struct TaskRowButton: View {
     }
 }
 
-/// The three sheets a task row can raise from its context menu.
+/// The three sheets a task row can raise from its context menu, plus the help-request actions.
 private struct TaskRowSheets: ViewModifier {
     let viewModel: AppViewModel
     @Binding var templateRunInputTask: AgentTask?
     @Binding var taskEditorTask: AgentTask?
     @Binding var sendBackTask: AgentTask?
+    @Binding var helpAnswerTask: AgentTask?
+    @Binding var stopConfirmTask: AgentTask?
 
     func body(content: Content) -> some View {
         content
+            .modifier(TaskRowHelpActions(viewModel: viewModel, helpAnswerTask: $helpAnswerTask, stopConfirmTask: $stopConfirmTask))
             .sheet(item: $templateRunInputTask) { task in
                 TemplateRunInputSheet(
                     task: task,
@@ -822,11 +836,14 @@ private struct TaskRow: View {
     let indent: CGFloat
     let viewModel: AppViewModel
     let onStartRunnableTask: (AgentTask) -> Void
+    /// Opens the answer sheet for a task parked on a help request.
+    let onAnswerHelp: (AgentTask) -> Void
 
     var body: some View {
         Group {
             if style == .active && task.status.isInProgress {
-                TaskRowRunningLayout(task: task, style: style, density: density, viewModel: viewModel)
+                TaskRowRunningLayout(task: task, style: style, density: density, viewModel: viewModel,
+                                     onAnswerHelp: onAnswerHelp)
             } else {
                 switch density {
                 case .standard:
@@ -864,6 +881,7 @@ private struct TaskRowRunningLayout: View {
     let style: TaskRowStyle
     let density: TaskRowDensity
     let viewModel: AppViewModel
+    let onAnswerHelp: (AgentTask) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -880,8 +898,22 @@ private struct TaskRowRunningLayout: View {
                         .foregroundStyle(.tertiary)
                         .help("A run of a template")
                 }
-                TaskRunningElapsed(start: task.startedAt ?? task.createdAt)
-                    .fixedSize()
+                // Only a task something is working on gets a ticking clock. A parked task (paused,
+                // awaiting review, awaiting help) counted up from `startedAt` forever — through a
+                // quit and relaunch — reading as "busy for 139 hours" when nothing was running.
+                if task.status.showsLiveElapsed {
+                    TaskRunningElapsed(start: task.startedAt ?? task.createdAt)
+                        .fixedSize()
+                } else if task.status == .awaitingHelp {
+                    TaskNeedsHelpButton(onAnswer: { onAnswerHelp(task) })
+                        .fixedSize()
+                } else {
+                    Text(task.status.displayName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
             HStack(spacing: 6) {
                 TaskCostChip(taskID: task.id, density: density, viewModel: viewModel)
@@ -1905,6 +1937,178 @@ private struct SendBackToBrownSheet: View {
         }
         .padding(20)
         .frame(minWidth: 420, idealWidth: 480)
+    }
+}
+
+// MARK: - Help request
+
+/// Stands in for the elapsed clock on a row parked on a help request: says WHY nothing is moving
+/// and is itself the way forward (opens the answer sheet). Before this, such a row — especially one
+/// restored after a relaunch — showed only a question-mark badge and a clock still counting up.
+private struct TaskNeedsHelpButton: View {
+    let onAnswer: () -> Void
+
+    var body: some View {
+        Button(action: onAnswer, label: {
+            HStack(spacing: 3) {
+                Image(systemName: "lifepreserver")
+                    .imageScale(.small)
+                Text("Needs help · Answer…")
+                    .font(.caption2.bold())
+            }
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(.orange.opacity(0.15)))
+        })
+        .buttonStyle(.plain)
+        .help("This task is paused on a question from Brown. Click to read it and answer, or stop the task.")
+        .accessibilityLabel("Answer help request")
+    }
+}
+
+/// Shows a parked task's help request and lets the user answer it (relayed to Smith, who resumes the
+/// task with `provide_help`) or stop the task (confirmed separately). Never changes the task's status
+/// itself.
+private struct HelpRequestAnswerSheet: View {
+    let task: AgentTask
+    let viewModel: AppViewModel
+    @Binding var helpAnswerTask: AgentTask?
+    @Binding var stopConfirmTask: AgentTask?
+
+    @State private var answer = ""
+    @State private var deliveryError: String?
+    @State private var isSending = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("“\(task.title)” needs help", systemImage: "lifepreserver.fill")
+                .font(.headline)
+                .foregroundStyle(.orange)
+            HelpRequestBlockerText(helpRequest: task.helpRequest)
+            HelpAnswerEditor(answer: $answer, deliveryError: deliveryError)
+            HelpRequestAnswerButtons(task: task, canSend: !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                     helpAnswerTask: $helpAnswerTask, stopConfirmTask: $stopConfirmTask, send: send)
+        }
+        .disabled(isSending)
+        .interactiveDismissDisabled(isSending)
+        .padding(20)
+        .frame(minWidth: 460, idealWidth: 540)
+    }
+
+    private func send() {
+        guard !isSending else { return }
+        isSending = true
+        let draft = answer
+        Task {
+            deliveryError = await viewModel.answerHelpRequest(task, answer: draft)
+            isSending = false
+            if deliveryError == nil { helpAnswerTask = nil }
+        }
+    }
+}
+
+private struct HelpAnswerEditor: View {
+    @Binding var answer: String
+    let deliveryError: String?
+
+    var body: some View {
+        Text("Agent Smith will relay your answer to Brown.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        TextEditor(text: $answer)
+            .font(.body)
+            .frame(minHeight: 110)
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.secondary.opacity(0.3)))
+        if let deliveryError {
+            Text(deliveryError).foregroundStyle(.red).textSelection(.enabled)
+        }
+    }
+}
+
+/// The worker's blocker, verbatim and selectable.
+private struct HelpRequestBlockerText: View {
+    let helpRequest: String?
+
+    var body: some View {
+        Text("Brown stopped and asked:")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        ScrollView {
+            Text(helpRequest ?? "(No help request text was recorded for this task.)")
+                .font(.callout)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+        }
+        .frame(minHeight: 80, maxHeight: 220)
+        .background(RoundedRectangle(cornerRadius: 6).fill(.orange.opacity(0.06)))
+    }
+}
+
+/// Stop… / Cancel / Send Answer for the help sheet.
+private struct HelpRequestAnswerButtons: View {
+    let task: AgentTask
+    let canSend: Bool
+    @Binding var helpAnswerTask: AgentTask?
+    @Binding var stopConfirmTask: AgentTask?
+
+    let send: () -> Void
+
+    var body: some View {
+        HStack {
+            Button("Stop Task…", role: .destructive) {
+                helpAnswerTask = nil
+                stopConfirmTask = task
+            }
+            Spacer()
+            Button("Cancel", role: .cancel) { helpAnswerTask = nil }
+                .keyboardShortcut(.cancelAction)
+            Button("Send Answer", action: send)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSend)
+        }
+    }
+}
+
+/// The answer sheet and the Stop confirmation for a task parked on a help request.
+private struct TaskRowHelpActions: ViewModifier {
+    let viewModel: AppViewModel
+    @Binding var helpAnswerTask: AgentTask?
+    @Binding var stopConfirmTask: AgentTask?
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $helpAnswerTask) { task in
+                HelpRequestAnswerSheet(task: task, viewModel: viewModel,
+                                       helpAnswerTask: $helpAnswerTask, stopConfirmTask: $stopConfirmTask)
+            }
+            .modifier(StopTaskConfirmation(viewModel: viewModel, stopConfirmTask: $stopConfirmTask))
+    }
+}
+
+/// Stopping a task parked on a help request is an explicit, confirmed choice — never a side effect.
+private struct StopTaskConfirmation: ViewModifier {
+    let viewModel: AppViewModel
+    @Binding var stopConfirmTask: AgentTask?
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Stop “\(stopConfirmTask?.title ?? "")”?",
+            isPresented: Binding(get: { stopConfirmTask != nil }, set: { if !$0 { stopConfirmTask = nil } }),
+            titleVisibility: .visible,
+            presenting: stopConfirmTask,
+            actions: { task in
+                Button("Stop Task", role: .destructive) {
+                    stopConfirmTask = nil
+                    Task { await viewModel.stopHelpRequest(task) }
+                }
+                Button("Cancel", role: .cancel) { stopConfirmTask = nil }
+            },
+            message: { _ in
+                Text("The help request is withdrawn and the task becomes Interrupted. Nothing is deleted — you can Resume it later from the task list.")
+            }
+        )
     }
 }
 

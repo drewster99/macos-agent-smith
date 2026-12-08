@@ -188,7 +188,7 @@ public enum TaskTransitionCause: Codable, Sendable, Equatable, Hashable {
         case .userPaused:
             return [.running, .validating].contains(from) && to == .paused
         case .userStopped:
-            return [.running, .validating].contains(from) && to == .interrupted
+            return AgentTask.Status.userStoppable.contains(from) && to == .interrupted
         case .userAccepted, .userAcceptanceGranted:
             return from == .awaitingReview && to == .completed
         case .userFailed:

@@ -290,6 +290,8 @@ public struct ToolContext: Sendable {
     public let spawnBrown: @Sendable (AgentTask) async -> UUID?
     /// Callback to terminate an agent by ID. Second parameter is the caller's agent ID.
     public let terminateAgent: @Sendable (UUID, UUID) async -> Bool
+    /// A deliberate stop can interrupt a pending start. Routine worker cleanup uses terminateAgent.
+    public let stopWorker: @Sendable (UUID, UUID) async -> Bool
     /// Emergency abort: stops all agents. Requires user interaction to restart.
     /// Second parameter is the caller's role for attribution.
     public let abort: @Sendable (String, AgentRole?) async -> Void
@@ -502,6 +504,7 @@ public struct ToolContext: Sendable {
         currentProviderType: String? = nil,
         spawnBrown: @escaping @Sendable (AgentTask) async -> UUID?,
         terminateAgent: @escaping @Sendable (UUID, UUID) async -> Bool,
+        stopWorker: (@Sendable (UUID, UUID) async -> Bool)? = nil,
         abort: @escaping @Sendable (String, AgentRole?) async -> Void,
         agentRoleForID: @escaping @Sendable (UUID) async -> AgentRole?,
         agentIDForRole: @escaping @Sendable (AgentRole) async -> UUID? = { _ in nil },
@@ -584,6 +587,7 @@ public struct ToolContext: Sendable {
         self.currentProviderType = currentProviderType
         self.spawnBrown = spawnBrown
         self.terminateAgent = terminateAgent
+        self.stopWorker = stopWorker ?? terminateAgent
         self.abort = abort
         self.agentRoleForID = agentRoleForID
         self.agentIDForRole = agentIDForRole
