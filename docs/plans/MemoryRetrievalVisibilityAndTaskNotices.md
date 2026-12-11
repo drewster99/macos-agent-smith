@@ -206,11 +206,20 @@ the same calls.
 
 - New retrieval point `RetrievalSource.workerToolResult` (setting `beforeWorkerToolResult`, memory ON, prior
   tasks OFF by default).
-- Triggers:
-  1. a FAILED tool call: query = tool name + a bounded form of the parameters + the error text;
-  2. a REVIEWED tool call: reuse the `.securityToolReview` results already retrieved for that call (no second
-     embedding), gated by a stricter worker cosine floor (constant next to `memoryInjectionCosineGate`; value
-     chosen with a `RetrievalEvalRunner` sweep, documented).
+- Every worker tool call, success or error, gets ONE "call" retrieval (user decision 2026-12-11):
+  1. If the Security Agent reviewed the call and ran its `.securityToolReview` search, the worker gets the
+     SAME results (no second search). A search that found nothing counts as done: the same query would find
+     the same nothing, so it is not repeated.
+  2. Otherwise (auto-approved call, review toggle off, or `.securityToolReview` memory search off), the
+     worker's own search runs with the same query shape the security review uses (tool name + parameters +
+     task title + description), so both paths mean the same thing.
+- An ERROR result additionally gets an "error" retrieval: query = tool name + the error text. Its hits are
+  presented separately, labeled as possibly helpful FOR THE ERROR.
+- Exempt: the memory tools themselves (`save_memory`, `search_memory`) and `read_tool_output` — their results
+  are memory or the call's own output; attaching memories to them is noise.
+- Both retrievals use the worker cosine floor (stricter than `memoryInjectionCosineGate`, because this runs on
+  every call; value chosen with a `RetrievalEvalRunner` sweep and documented). When the call retrieval is
+  reused from the security review, the worker floor is applied to those results before attaching.
 - Delivery: appended to the tool RESULT the worker reads, inside the Phase 1 labeled block. The transcript's
   tool-output row is unchanged except for typed metadata carrying the memory IDs.
 - No repeats: each worker keeps the set of memory IDs it has received for its task (persisted on the task so a
@@ -229,9 +238,14 @@ Related fixes in this phase:
 - Correct Brown's prompt (`BrownBehavior.swift:162, 200`) to describe what it actually receives.
 
 Tests:
-- failed call with a matching memory → result carries the labeled block, IDs recorded, count +1;
-- same memory on a later failure in the same task → not repeated; after a respawn → still not repeated;
-- reviewed call reuses the security retrieval (no extra embedding call);
+- reviewed call whose security review searched → worker gets those results, no extra embedding call;
+- reviewed call whose security search found nothing → nothing attached, no second search;
+- auto-approved call / review off / security memory search off → worker's own search runs;
+- successful call with a matching memory → result carries the labeled block, IDs recorded, count +1;
+- error result → call block plus a separate "for the error" block from the error query;
+- the same memory from both retrievals on one call → shown once (in the error block);
+- same memory on a later call in the same task → not repeated; after a respawn → still not repeated;
+- memory tools and `read_tool_output` → nothing attached;
 - below the worker floor → nothing attached;
 - setting OFF → nothing attached, disabled branch reported;
 - briefing includes stored memories/prior tasks when present, nothing when absent;
