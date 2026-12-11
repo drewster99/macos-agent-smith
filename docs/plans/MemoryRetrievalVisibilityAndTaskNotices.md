@@ -29,7 +29,8 @@ A code and log review on 2026-12-11 found:
 - A task's `task_update` goes to whichever agent started the task: the coordinating worker for a child task,
   Smith otherwise.
 - Smith is told about user-created tasks and about worker-self-terminated failures.
-- A coordinator parked on `wait_for_child_tasks` gets a fallback wake, default 15 minutes (Phase 5).
+- A coordinator parked on `wait_for_child_tasks` gets a periodic child-activity digest like Smith's, default
+  every 15 minutes (Phase 5).
 - Workers get memory hits tied to their tool calls and results; the worker briefing includes the task's
   stored memories and prior tasks; `search_memory` is approved for workers by default (Phase 6).
 
@@ -153,32 +154,49 @@ Tests:
 - `SmithTaskBriefing.note(.workerSelfTerminated)` is non-nil for a top-level task;
 - for a coordinated child, the coordinator note replaces Smith's.
 
-## Phase 5 — Fallback wake for a coordinator parked on its children
+## Phase 5 — Periodic child-activity digest for a coordinator (modeled on Smith's digest)
 
-User decision 2026-12-11: keep the park; add a fallback wake, default 15 minutes.
+User decisions 2026-12-11: keep the park; give a coordinator a periodic digest like Smith's Brown-activity
+digest, on a long interval (default 15 minutes).
 
 Today a parked coordinator wakes only on a child outcome/stall note or a message addressed to it. A child
 that stays `running` without finishing (a looping worker, a long tool, retries) keeps the coordinator asleep
 indefinitely, holding a worker slot.
 
-- New orchestration setting `coordinatorFallbackWakeMinutes` (default 15; OFF = no fallback wake, the
-  disabled branch is reported as for the other switches).
-- The timer is measured from the coordinator's LAST wake or delivered note — any child note or child update
-  (Phase 3) resets it. Normally child updates keep arriving and the fallback never fires.
-- When it fires: a `coordinator_briefing`-family notification (durable, broker-delivered, deterministic id per
-  park + interval so a resubmission dedups) with one line per unfinished child: status, time running, time
-  since its last `task_update`, time since its worker's last tool call. Guidance: wait again with
-  `wait_for_child_tasks`, ask the child for status, or stop it — do not poll.
-- Implemented with the existing wake scheduling (`WakeScheduler`), not a new timer mechanism; cancelled when
-  the coordinator wakes for any other reason, re-armed when it parks again.
-- Update `wait_for_child_tasks`' description and Brown's prompt: it also wakes after the fallback interval.
+Smith's digest today (for reference): `AgentActor.checkSmithDigest` every 600 s
+(`smithDigestIntervalSeconds`), built by `OrchestrationRuntime.assembleBrownActivityDigest(channel:since:)`
+from channel messages since the last digest — tool calls and top tools, task_update count and the last one,
+Security Agent denials, direct Brown→Smith messages. Returns nil when there was no Brown activity (that
+suppression exists because a "0 tool calls" digest once woke Smith into a text-only loop).
+
+Design:
+- ONE digest builder: generalize `assembleBrownActivityDigest` to take a task scope (a set of task IDs) and
+  report per task. Smith's call passes the tasks Smith supervises; a coordinator's call passes its unfinished
+  children. Both digests come from the same function.
+  - Side fix: Smith's digest currently counts every Brown on the channel as one ("Brown made N tool calls"),
+    mixing concurrent workers and child-task workers. Per-task lines fix that.
+- Coordinator digest: on its own interval, setting `coordinatorDigestMinutes` (default 15; OFF reported as
+  the disabled branch like the other switches). Measured from the coordinator's last wake; a child note or a
+  child update (Phase 3) resets it, so with regular updates it rarely fires.
+- Delivered while the coordinator is parked on `wait_for_child_tasks` (Smith's is skipped while parked;
+  the coordinator's exists precisely for the park). Delivery is through the broker to
+  `.taskWorker(coordinatorTaskID)` (durable, deterministic id per park + interval).
+- Per unfinished child: status, time running, tool calls and top tools in the window, task_update count and
+  the last one, Security Agent denials, time since its worker's last tool call.
+- Silence is reported, once: if a running child had NO activity in the window, the digest says so
+  ("no activity for N min — possibly stuck"). To avoid the loop Smith's digest hit, a child already reported
+  silent is not reported again until it shows activity; if nothing new is reportable, no wake.
+- Guidance with the digest: act only if something looks wrong (stuck, off-track, repeating failures); then ask
+  the child, or stop it; otherwise call `wait_for_child_tasks` again. Do not poll.
+- Update `wait_for_child_tasks`' description and Brown's prompt: it also wakes for the periodic digest.
 
 Tests:
-- parked coordinator with a running child and no notes → woken once after the interval with the digest;
-- a child update before the interval → timer resets, no fallback wake;
-- coordinator woken for another reason → timer cancelled; re-armed on the next park;
-- setting OFF → no wake, disabled branch reported;
-- digest lists only unfinished children.
+- parked coordinator, child active, no notes → one digest after the interval, scoped to its children only;
+- another task's worker activity never appears in the coordinator's digest;
+- child update before the interval → clock resets, no digest;
+- running child silent for the window → reported once; still silent next window → no wake;
+- setting OFF → no digest, disabled branch reported;
+- Smith's digest after the refactor: same content for one worker; per-task lines with two workers.
 
 ## Phase 6 — Memory hits for workers on tool calls and results
 
@@ -236,7 +254,8 @@ Tests:
    `injectionCount` went up by one.
 4. Run a coordinator task with one child; confirm the child's `task_update` reaches the coordinator
    (request log of the coordinator's model) and not Smith, and that it wakes the parked coordinator.
-   With a short test interval, confirm the fallback wake digest arrives when the child sends no update.
+   With a short test interval, confirm the coordinator's digest arrives, lists only its children, and reports
+   a silent child once.
 5a. Force a tool failure that matches a stored gotcha memory; confirm the worker's next request contains the
    labeled block once, and not again on a repeat failure.
 5. Create a task from the New Task sheet; confirm Smith's next request contains the created-task notice.
