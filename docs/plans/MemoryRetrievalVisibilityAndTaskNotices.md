@@ -29,6 +29,9 @@ A code and log review on 2026-12-11 found:
 - A task's `task_update` goes to whichever agent started the task: the coordinating worker for a child task,
   Smith otherwise.
 - Smith is told about user-created tasks and about worker-self-terminated failures.
+- A coordinator parked on `wait_for_child_tasks` gets a fallback wake, default 15 minutes (Phase 5).
+- Workers get memory hits tied to their tool calls and results; the worker briefing includes the task's
+  stored memories and prior tasks; `search_memory` is approved for workers by default (Phase 6).
 
 ## Phase 1 — Labeled memory block for one-shot evaluation prompts
 
@@ -150,13 +153,75 @@ Tests:
 - `SmithTaskBriefing.note(.workerSelfTerminated)` is non-nil for a top-level task;
 - for a coordinated child, the coordinator note replaces Smith's.
 
+## Phase 5 — Fallback wake for a coordinator parked on its children
+
+User decision 2026-12-11: keep the park; add a fallback wake, default 15 minutes.
+
+Today a parked coordinator wakes only on a child outcome/stall note or a message addressed to it. A child
+that stays `running` without finishing (a looping worker, a long tool, retries) keeps the coordinator asleep
+indefinitely, holding a worker slot.
+
+- New orchestration setting `coordinatorFallbackWakeMinutes` (default 15; OFF = no fallback wake, the
+  disabled branch is reported as for the other switches).
+- The timer is measured from the coordinator's LAST wake or delivered note — any child note or child update
+  (Phase 3) resets it. Normally child updates keep arriving and the fallback never fires.
+- When it fires: a `coordinator_briefing`-family notification (durable, broker-delivered, deterministic id per
+  park + interval so a resubmission dedups) with one line per unfinished child: status, time running, time
+  since its last `task_update`, time since its worker's last tool call. Guidance: wait again with
+  `wait_for_child_tasks`, ask the child for status, or stop it — do not poll.
+- Implemented with the existing wake scheduling (`WakeScheduler`), not a new timer mechanism; cancelled when
+  the coordinator wakes for any other reason, re-armed when it parks again.
+- Update `wait_for_child_tasks`' description and Brown's prompt: it also wakes after the fallback interval.
+
+Tests:
+- parked coordinator with a running child and no notes → woken once after the interval with the digest;
+- a child update before the interval → timer resets, no fallback wake;
+- coordinator woken for another reason → timer cancelled; re-armed on the next park;
+- setting OFF → no wake, disabled branch reported;
+- digest lists only unfinished children.
+
+## Phase 6 — Memory hits for workers on tool calls and results
+
+User decision 2026-12-11: workers (every Brown, coordinators and children alike) receive memory hits tied to
+their tool calls; they currently receive none automatically, while the Security Agent receives memories for
+the same calls.
+
+- New retrieval point `RetrievalSource.workerToolResult` (setting `beforeWorkerToolResult`, memory ON, prior
+  tasks OFF by default).
+- Triggers:
+  1. a FAILED tool call: query = tool name + a bounded form of the parameters + the error text;
+  2. a REVIEWED tool call: reuse the `.securityToolReview` results already retrieved for that call (no second
+     embedding), gated by a stricter worker cosine floor (constant next to `memoryInjectionCosineGate`; value
+     chosen with a `RetrievalEvalRunner` sweep, documented).
+- Delivery: appended to the tool RESULT the worker reads, inside the Phase 1 labeled block. The transcript's
+  tool-output row is unchanged except for typed metadata carrying the memory IDs.
+- No repeats: each worker keeps the set of memory IDs it has received for its task (persisted on the task so a
+  respawn does not re-inject); a memory is attached at most once per task.
+- Size cap: at most 3 hits; each entry truncated to a fixed length with "full text: `search_memory`" when cut.
+- Recording: `recordInjections` per delivered hit; memory IDs as typed metadata on the tool-output row.
+- The oversized-result spill (`ToolResultCap`) applies to the tool's own output only; the memory block is
+  appended after capping so it is never spilled away.
+
+Related fixes in this phase:
+- Worker briefing: `composeBrownTaskBriefing` includes the task's stored `relevantMemories` and
+  `relevantPriorTasks` in a labeled block (what Brown's prompt already claims), counted with
+  `recordInjections`. Applies to child tasks too.
+- `search_memory` joins `ToolPolicy.workerToolsApprovedByDefault` (read-only; Brown's prompt tells it to
+  search). A global Never or per-task Off still removes it.
+- Correct Brown's prompt (`BrownBehavior.swift:162, 200`) to describe what it actually receives.
+
+Tests:
+- failed call with a matching memory → result carries the labeled block, IDs recorded, count +1;
+- same memory on a later failure in the same task → not repeated; after a respawn → still not repeated;
+- reviewed call reuses the security retrieval (no extra embedding call);
+- below the worker floor → nothing attached;
+- setting OFF → nothing attached, disabled branch reported;
+- briefing includes stored memories/prior tasks when present, nothing when absent;
+- `search_memory` available to a worker whose scoping did not pick it; absent under a global Never.
+
 ## Not in scope (found during the review, listed for a later decision)
 
-- Brown never receives memories or prior tasks automatically; its prompt says it does
-  (`BrownBehavior.swift:162, 200`). Memories retrieved and stored on a task (`relevantMemories`,
-  `relevantPriorTasks`) reach no model unless the task starts on the cold path.
 - `get_task_details` does not include a task's stored memories or prior tasks.
-- `search_memory` is not approved for Brown by default; Brown searched 1 time in each of Nov and Dec 2026.
 - Child-task retrieval runs before the checks that can refuse the child.
 - Stale comments: `AgentActor.swift:1644` (`save_memory` "forced throughout"), and the
   `autoContextTriggerMessage` doc comment (skip when the marker is present — the code does not).
@@ -170,6 +235,9 @@ Tests:
    labeled block; confirm the evaluation record and the channel row carry the memory ID; confirm the memory's
    `injectionCount` went up by one.
 4. Run a coordinator task with one child; confirm the child's `task_update` reaches the coordinator
-   (request log of the coordinator's model) and not Smith.
+   (request log of the coordinator's model) and not Smith, and that it wakes the parked coordinator.
+   With a short test interval, confirm the fallback wake digest arrives when the child sends no update.
+5a. Force a tool failure that matches a stored gotcha memory; confirm the worker's next request contains the
+   labeled block once, and not again on a repeat failure.
 5. Create a task from the New Task sheet; confirm Smith's next request contains the created-task notice.
 6. Each phase: recheck, then commit to `main`. No push unless asked.
