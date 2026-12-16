@@ -1,6 +1,7 @@
 # Memory retrieval visibility, and task notices to the agent that owns the task
 
-Status: PLANNED (2026-12-11). Nothing implemented yet.
+Status: PLANNED (2026-12-11), revised after a recheck on 2026-12-16 (see "Recheck 2026-12-16"). Nothing
+implemented yet.
 
 ## Why
 
@@ -48,12 +49,17 @@ A code and log review on 2026-12-11 found:
   the validator `relevantContext` field) or fold them into the block — one heading, not two.
 - The marker strings are constants next to `AgentActor.autoMemoryContextMarker`'s documentation pattern
   (named, documented as a prompt-injection boundary).
+- Smith's block (`AgentActor.formatAutoMemoryContextBlock`) is a second, separate formatter with the same
+  weakness: entry text is not escaped, so a memory containing `[/AUTO_MEMORY_CONTEXT]` ends the block early.
+  Both blocks get their entry text from ONE shared entry formatter that strips/escapes every boundary marker;
+  each keeps its own framing note and markers.
 
 Tests (Swift Testing, `AgentSmithTests`):
 - block starts with the opening marker, then the warning line, and ends with the closing marker;
 - nil when there are no results (unchanged);
 - a memory whose content contains the closing marker cannot end the block early (escape or strip the marker
-  inside entry text), so stored text cannot break out of the boundary.
+  inside entry text), so stored text cannot break out of the boundary — for both the one-shot block and Smith's
+  `[AUTO_MEMORY_CONTEXT]` block.
 
 ## Phase 2 — Record what reached each verdict
 
@@ -106,8 +112,13 @@ including when the coordinator has ended — to Smith, as today.
 
 - `TaskUpdateTool`: resolve the recipient through one function (next to `CoordinatorTaskBriefing.route`),
   not inline.
-- Delivery to the coordinator goes through the `NotificationBroker` to `.taskWorker(coordinatorTaskID)`,
-  like `CoordinatorBriefingDelivery`: durable, survives a respawn, and is how a parked coordinator is woken.
+- The update stays a channel message, as today, so the user still sees every child update in the
+  transcript (Smith's guidance relies on that: "The user ALREADY SEES Brown's task update directly in the
+  channel"). Only its recipient changes (the coordinator's worker instead of Smith); the
+  `taskStore.addUpdate` record is unchanged.
+- The coordinator is told through the `NotificationBroker` to `.taskWorker(coordinatorTaskID)`, like
+  `CoordinatorBriefingDelivery`: durable, survives a respawn, and is how a parked coordinator is woken. The
+  notification carries the update text; it does not replace the channel row.
   Add a first-party notification type (`KnownNotificationType.childTaskUpdate`) with a registered handler;
   the startup guard requires every first-party type to have one.
 - The update text and the separate "scrutinize this update" guidance stay separate (prompt-injection
@@ -123,7 +134,7 @@ including when the coordinator has ended — to Smith, as today.
 
 Tests:
 - top-level task → Smith (unchanged);
-- child of a coordinating task → coordinator's queue, not Smith;
+- child of a coordinating task → coordinator's queue, not Smith; the channel row is still posted (user sees it);
 - child whose coordinator ended → Smith;
 - delivered update wakes a coordinator parked on `wait_for_child_tasks`;
 - queued update survives a coordinator respawn (drained after its briefing turn);
@@ -181,6 +192,9 @@ Design:
 - Delivered while the coordinator is parked on `wait_for_child_tasks` (Smith's is skipped while parked;
   the coordinator's exists precisely for the park). Delivery is through the broker to
   `.taskWorker(coordinatorTaskID)` (durable, deterministic id per park + interval).
+- Attribution: channel messages carry the worker's `agentID`, not a task ID. Map agent → task with the task's
+  `assigneeIDs` (which include a respawned worker's earlier IDs; verify, and add the old ID on respawn if not),
+  never with `taskTitle` (not unique). Today's `assembleBrownActivityDigest` only checks `sender == .agent(.brown)`.
 - Per unfinished child: status, time running, tool calls and top tools in the window, task_update count and
   the last one, Security Agent denials, time since its worker's last tool call.
 - Silence is reported, once: if a running child had NO activity in the window, the digest says so
@@ -206,24 +220,33 @@ the same calls.
 
 - New retrieval point `RetrievalSource.workerToolResult` (setting `beforeWorkerToolResult`, memory ON, prior
   tasks OFF by default).
-- Every worker tool call, success or error, gets ONE "call" retrieval (user decision 2026-12-11):
-  1. If the Security Agent reviewed the call and ran its `.securityToolReview` search, the worker gets the
-     SAME results (no second search). A search that found nothing counts as done: the same query would find
-     the same nothing, so it is not repeated.
-  2. Otherwise (auto-approved call, review toggle off, or `.securityToolReview` memory search off), the
-     worker's own search runs with the same query shape the security review uses (tool name + parameters +
-     task title + description), so both paths mean the same thing.
+- Every worker tool call, success or error, gets ONE "call" retrieval with its OWN call-focused query:
+  tool name + parameters (no task description). SUPERSEDES the 2026-12-11 "reuse the security review's results"
+  decision, after the 2026-12-12 measurement (Recheck 2026-12-16, item 1): the security query is dominated by
+  the ~14,500-character task description, so it returns nearly the same 3 memories on every call (~6,500
+  characters, 22 distinct memories over 978 calls, top memory on 700 of them) and costs ~1 s per call. The
+  call-only query found 89 distinct memories, repeated the previous call's set 15–25% of the time, and costs
+  ~55 ms.
+- The task-level memories (what the description matches) are given ONCE, in the worker briefing (below), and
+  again after the worker's context is compacted — not re-fetched on every call.
 - An ERROR result additionally gets an "error" retrieval: query = tool name + the error text. Its hits are
   presented separately, labeled as possibly helpful FOR THE ERROR.
-- Exempt: the memory tools themselves (`save_memory`, `search_memory`) and `read_tool_output` — their results
-  are memory or the call's own output; attaching memories to them is noise.
-- Both retrievals use the worker cosine floor (stricter than `memoryInjectionCosineGate`, because this runs on
-  every call; value chosen with a `RetrievalEvalRunner` sweep and documented). When the call retrieval is
-  reused from the security review, the worker floor is applied to those results before attaching.
+- Exempt: the memory tools themselves (`save_memory`, `search_memory`), `read_tool_output`, and the
+  orchestration tools (`task_update`, `task_complete`, `request_help`, `report_precondition_unmet`,
+  `reply_to_user`, `wait_for_child_tasks`) — their results are memory, the call's own output, or bookkeeping;
+  attaching memories to them is noise.
+- Both retrievals use the worker cosine floor, stricter than `memoryInjectionCosineGate` (0.58 filters
+  nothing: the median top match on these queries is 0.82). Start at 0.66 (call-only query: 0.86 hits and
+  ~1,000 characters per call on the 978-call sample); confirm with `ToolCallRetrievalEvalRunner` and document.
 - Delivery: appended to the tool RESULT the worker reads, inside the Phase 1 labeled block. The transcript's
   tool-output row is unchanged except for typed metadata carrying the memory IDs.
-- No repeats: each worker keeps the set of memory IDs it has received for its task (persisted on the task so a
-  respawn does not re-inject); a memory is attached at most once per task.
+- Repeats — OPEN DECISION. The user rejected "at most once per task" (2026-12-11: long tasks forget, and
+  resurfacing is the point). Proposed instead: do not re-attach a memory while an earlier copy is still in the
+  worker's context (it is dropped from context by compaction, so it can come back after). Needs the worker's
+  context to report which memory IDs it still holds; nothing is persisted on the task.
+- Context budget: every attached block stays in the worker's history until compaction. At ~1,000 characters per
+  call, a 300-call task carries ~300 KB of memory text; the repeat rule and the floor are what keep that down.
+  Measure on a real task before turning it on by default.
 - Size cap: at most 3 hits; each entry truncated to a fixed length with "full text: `search_memory`" when cut.
 - Recording: `recordInjections` per delivered hit; memory IDs as typed metadata on the tool-output row.
 - The oversized-result spill (`ToolResultCap`) applies to the tool's own output only; the memory block is
@@ -238,17 +261,17 @@ Related fixes in this phase:
 - Correct Brown's prompt (`BrownBehavior.swift:162, 200`) to describe what it actually receives.
 
 Tests:
-- reviewed call whose security review searched → worker gets those results, no extra embedding call;
-- reviewed call whose security search found nothing → nothing attached, no second search;
-- auto-approved call / review off / security memory search off → worker's own search runs;
+- every non-exempt call runs the call-only query (tool + parameters), whether or not the Security Agent
+  reviewed it; the query never contains the task description;
 - successful call with a matching memory → result carries the labeled block, IDs recorded, count +1;
 - error result → call block plus a separate "for the error" block from the error query;
 - the same memory from both retrievals on one call → shown once (in the error block);
-- same memory on a later call in the same task → not repeated; after a respawn → still not repeated;
-- memory tools and `read_tool_output` → nothing attached;
+- same memory on a later call while an earlier copy is in context → not repeated; after compaction → may
+  return (per the open repeat decision);
+- memory tools, `read_tool_output` and orchestration tools → nothing attached;
 - below the worker floor → nothing attached;
 - setting OFF → nothing attached, disabled branch reported;
-- briefing includes stored memories/prior tasks when present, nothing when absent;
+- briefing includes stored memories/prior tasks when present, nothing when absent; re-sent after compaction;
 - `search_memory` available to a worker whose scoping did not pick it; absent under a global Never.
 
 ## Not in scope (found during the review, listed for a later decision)
@@ -257,6 +280,23 @@ Tests:
 - Child-task retrieval runs before the checks that can refuse the child.
 - Stale comments: `AgentActor.swift:1644` (`save_memory` "forced throughout"), and the
   `autoContextTriggerMessage` doc comment (skip when the marker is present — the code does not).
+
+- The Security Agent's own `.securityToolReview` query has the same problem as above (description-dominated,
+  same memories every call, ~1 s per review). Proposal for a separate decision: call-focused query there too,
+  with the task-level memories given once.
+
+## Recheck 2026-12-16
+
+1. Phase 6 was still the pre-measurement design (reuse the security search). Replaced with the call-only query
+   (data from `ToolCallRetrievalEvalRunner`, 1000 Brown calls, 2026-12-12).
+2. Phase 3 would have moved child updates off the channel, hiding them from the user. The channel row stays.
+3. Phase 5 assumed per-task attribution the channel does not carry; it now maps `agentID` via `assigneeIDs`.
+4. Phase 1 covered only the one-shot formatter; Smith's block has the same escape hole. Both now share one entry
+   formatter.
+5. Phase 6 exempt list lacked the orchestration tools; added.
+6. Phase 6 "no repeats per task (persisted)" contradicted the user's objection; now an open decision with a
+   proposal, and the context cost is stated.
+7. Validation steps were numbered 5a before 5; renumbered.
 
 ## Validation (all phases)
 
@@ -270,7 +310,7 @@ Tests:
    (request log of the coordinator's model) and not Smith, and that it wakes the parked coordinator.
    With a short test interval, confirm the coordinator's digest arrives, lists only its children, and reports
    a silent child once.
-5a. Force a tool failure that matches a stored gotcha memory; confirm the worker's next request contains the
-   labeled block once, and not again on a repeat failure.
-5. Create a task from the New Task sheet; confirm Smith's next request contains the created-task notice.
-6. Each phase: recheck, then commit to `main`. No push unless asked.
+5. Force a tool failure that matches a stored gotcha memory; confirm the worker's next request contains the
+   labeled block, and (per the repeat decision) not again while it is still in context.
+6. Create a task from the New Task sheet; confirm Smith's next request contains the created-task notice.
+7. Each phase: recheck, then commit to `main`. No push unless asked.
