@@ -230,8 +230,9 @@ the same calls.
   characters, 22 distinct memories over 978 calls, top memory on 700 of them) and costs ~1 s per call. The
   call-only query found 89 distinct memories, repeated the previous call's set 15–25% of the time, and costs
   ~55 ms.
-- The task-level memories (what the description matches) are given ONCE, in the worker briefing (below), and
-  again after the worker's context is compacted — not re-fetched on every call.
+- The task-level memories (what the description matches) are given ONCE, in the worker briefing (below). After
+  a compaction they are re-attached as carried memories on the next request's newest message (normal expiry),
+  not re-fetched on every call.
 - An ERROR result additionally gets an "error" retrieval: query = tool name + the error text. Its hits are
   presented separately, labeled as possibly helpful FOR THE ERROR.
 - Exempt: the memory tools themselves (`save_memory`, `search_memory`), `read_tool_output`, and the
@@ -243,14 +244,24 @@ the same calls.
   ~1,000 characters per call on the 978-call sample); confirm with `ToolCallRetrievalEvalRunner` and document.
 - Delivery — "carried memories" (user decision 2026-12-16). Memory blocks are NEVER written into
   `conversationHistory`. The actor keeps a small table: memory ID → anchor and the turn of its last hit. The
-  anchor is the `toolCallID` of the tool result that retrieved it (`LLMMessage` has no message ID; the
-  tool-call ID is unique and survives history edits that keep the message). When each request is built (the one seam:
+  anchor is the anchor message's INDEX in `conversationHistory`, stamped with `historyRewriteCount`.
+  `LLMMessage` has no message ID, and the tool-call ID cannot serve: some servers reuse `call_0` every turn,
+  and `ModelSwitchHistory` reissues every tool-call ID on a model switch. Any history rewrite that removes or
+  reorders messages (`markHistoryRewritten`: prune, compaction splice, `/clear`) drops all carried memories
+  (they return on the next hit). A model switch rewrites messages in place; verify `ModelSwitchHistory.adapt`
+  keeps the count and order, and treat it as a dropping rewrite if it does not. Worker and Smith anchors work
+  the same way. When each request is built (the one seam:
   `messagesForLLM = conversationHistory`, AgentActor.swift ~1860), a copy of the history gets, on each anchor
   message, one Phase 1 labeled block holding the memories anchored there.
   - A memory that hits again MOVES to the newest result that retrieved it: one copy, ever.
   - A memory that does not hit again stays on its anchor and recedes into history as the conversation moves on.
-  - It is dropped after `carriedMemoryMaximumTurns` turns (10) since its last hit, or when compaction removes
-    its anchor message. Either way it can come back on a later hit.
+  - It is dropped after `carriedMemoryMaximumTurns` turns (10) since its last hit, or on a history rewrite.
+    Either way it can come back on a later hit. A "turn" is one LLM request by that agent.
+  - At most `carriedMemoryMaximumCount` memories (9) are carried at once; past that, the one with the oldest
+    last hit is dropped first.
+  - Context accounting: the carried blocks are sent but not in the history, so the size estimates that drive
+    compaction and context-limit checks (`apiOverheadChars`, the per-turn delta near AgentActor.swift ~4752)
+    must add the carried blocks' size; otherwise a request can exceed the window the estimate thinks it fits.
   - The transcript's tool-output row is unchanged except for typed metadata carrying the memory IDs.
   - The block is appended to the anchor's `.toolResult(content:)` text in the request copy, so every provider
     adapter encodes it unchanged; no per-provider code.
@@ -271,8 +282,7 @@ Smith uses the same mechanism (user decision 2026-12-16): Smith's per-user-messa
 `[AUTO_MEMORY_CONTEXT]` block is today appended to the pending user message and stays in
 `conversationHistory` until compaction, piling up a block per user message. With carried memories it anchors on
 the user message that retrieved it, moves on re-hit, and expires after 10 turns. One mechanism for both roles.
-A user message has no tool-call ID, so Smith's anchor is the message's position, re-resolved after every
-history rewrite (`markHistoryRewritten`); a rewrite that removes it drops the carried memories.
+Smith's anchor is the user message's index, under the same rewrite rule as a worker's.
 
 Related fixes in this phase:
 - Worker briefing: `composeBrownTaskBriefing` includes the task's stored `relevantMemories` and
@@ -290,13 +300,18 @@ Tests:
 - the same memory from both retrievals on one call → shown once (in the error block);
 - carried memories: never present in `conversationHistory`; present in the request on their anchor message;
 - a re-hit moves the memory to the newest result (exactly one copy in the request);
-- a memory with no re-hit for 10 turns disappears from the request; compaction removing its anchor drops it;
+- a memory with no re-hit for 10 turns disappears from the request; any history rewrite drops all carried
+  memories; a model switch keeps them (if `adapt` keeps positions);
+- more than 9 carried → the oldest last hit is dropped first;
+- the context-size estimate includes the carried blocks;
+- two results with the same `call_0` tool-call ID: the memory stays on the right one (index anchor);
 - `recordInjections` counts a carry once, a re-hit again;
 - the request copy's anchor `.toolResult` content ends with the block; the saved history's does not;
 - memory tools, `read_tool_output` and orchestration tools → nothing attached;
 - below the worker floor → nothing attached;
 - setting OFF → nothing attached, disabled branch reported;
-- briefing includes stored memories/prior tasks when present, nothing when absent; re-sent after compaction;
+- briefing includes stored memories/prior tasks when present, nothing when absent; after a compaction they are
+  carried on the next request's newest message;
 - `search_memory` available to a worker whose scoping did not pick it; absent under a global Never.
 
 ## Not in scope (found during the review, listed for a later decision)
@@ -324,6 +339,16 @@ Tests:
    moving on re-hit and expiring after 10 turns.
 7. Validation steps were numbered 5a before 5; renumbered.
 
+## Recheck 2 (2026-12-16, after carried memories)
+
+1. The tool-call-ID anchor was wrong: ids repeat (`call_0`) and are reissued on a model switch. Anchors are
+   history indexes stamped with the rewrite counter; a rewrite drops carried memories.
+2. "Turn" was undefined: one LLM request by that agent.
+3. No total cap on carried memories: 9, oldest last hit dropped first.
+4. Carried blocks were missing from context-size estimates; added, or a request could overflow the window.
+5. "Re-send task-level memories after compaction" had no mechanism; they ride as carried memories.
+6. Validation step 5 still described the superseded repeat rule; rewritten.
+
 ## Validation (all phases)
 
 1. Build the app with drews-xcode-mcp (`AgentSmith` scheme): no errors, no new warnings.
@@ -336,7 +361,8 @@ Tests:
    (request log of the coordinator's model) and not Smith, and that it wakes the parked coordinator.
    With a short test interval, confirm the coordinator's digest arrives, lists only its children, and reports
    a silent child once.
-5. Force a tool failure that matches a stored gotcha memory; confirm the worker's next request contains the
-   labeled block, and (per the repeat decision) not again while it is still in context.
+5. Force a tool failure that matches a stored gotcha memory; confirm the worker's next request carries the
+   labeled block on that result, that a repeat failure moves it to the newest result (one copy), and that the
+   saved history (transcript / compaction input) never contains it.
 6. Create a task from the New Task sheet; confirm Smith's next request contains the created-task notice.
 7. Each phase: recheck, then commit to `main`. No push unless asked.
