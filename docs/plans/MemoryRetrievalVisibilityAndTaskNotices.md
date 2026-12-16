@@ -238,19 +238,38 @@ the same calls.
 - Both retrievals use the worker cosine floor, stricter than `memoryInjectionCosineGate` (0.58 filters
   nothing: the median top match on these queries is 0.82). Start at 0.66 (call-only query: 0.86 hits and
   ~1,000 characters per call on the 978-call sample); confirm with `ToolCallRetrievalEvalRunner` and document.
-- Delivery: appended to the tool RESULT the worker reads, inside the Phase 1 labeled block. The transcript's
-  tool-output row is unchanged except for typed metadata carrying the memory IDs.
-- Repeats — OPEN DECISION. The user rejected "at most once per task" (2026-12-11: long tasks forget, and
-  resurfacing is the point). Proposed instead: do not re-attach a memory while an earlier copy is still in the
-  worker's context (it is dropped from context by compaction, so it can come back after). Needs the worker's
-  context to report which memory IDs it still holds; nothing is persisted on the task.
-- Context budget: every attached block stays in the worker's history until compaction. At ~1,000 characters per
-  call, a 300-call task carries ~300 KB of memory text; the repeat rule and the floor are what keep that down.
-  Measure on a real task before turning it on by default.
+- Delivery — "carried memories" (user decision 2026-12-16). Memory blocks are NEVER written into
+  `conversationHistory`. The actor keeps a small table: memory ID → anchor and the turn of its last hit. The
+  anchor is the `toolCallID` of the tool result that retrieved it (`LLMMessage` has no message ID; the
+  tool-call ID is unique and survives history edits that keep the message). When each request is built (the one seam:
+  `messagesForLLM = conversationHistory`, AgentActor.swift ~1860), a copy of the history gets, on each anchor
+  message, one Phase 1 labeled block holding the memories anchored there.
+  - A memory that hits again MOVES to the newest result that retrieved it: one copy, ever.
+  - A memory that does not hit again stays on its anchor and recedes into history as the conversation moves on.
+  - It is dropped after `carriedMemoryMaximumTurns` turns (10) since its last hit, or when compaction removes
+    its anchor message. Either way it can come back on a later hit.
+  - The transcript's tool-output row is unchanged except for typed metadata carrying the memory IDs.
+  - The block is appended to the anchor's `.toolResult(content:)` text in the request copy, so every provider
+    adapter encodes it unchanged; no per-provider code.
+  - Prompt caching: a move or an expiry changes an earlier message, so the cached prefix breaks from that
+    message on. Moves happen on re-hits only, expiries at most once per memory. Measure cache reads/writes on
+    a real task before defaulting this on; if expiries prove costly, expire in batches.
+- Repeats: solved by the carried-memories design above (a memory is attached in one place at a time); no
+  per-task set is persisted.
+- Context budget: carried blocks are not in the saved history, so they do not accumulate; the request carries
+  at most the memories hit in the last 10 turns.
 - Size cap: at most 3 hits; each entry truncated to a fixed length with "full text: `search_memory`" when cut.
-- Recording: `recordInjections` per delivered hit; memory IDs as typed metadata on the tool-output row.
+- Recording: `recordInjections` when a memory is first anchored or moves (a new hit), not on every request
+  that carries it; memory IDs as typed metadata on the tool-output row.
 - The oversized-result spill (`ToolResultCap`) applies to the tool's own output only; the memory block is
   appended after capping so it is never spilled away.
+
+Smith uses the same mechanism (recommended 2026-12-16, pending the user's yes): Smith's
+`[AUTO_MEMORY_CONTEXT]` block is today appended to the pending user message and stays in
+`conversationHistory` until compaction, piling up a block per user message. With carried memories it anchors on
+the user message that retrieved it, moves on re-hit, and expires after 10 turns. One mechanism for both roles.
+A user message has no tool-call ID, so Smith's anchor is the message's position, re-resolved after every
+history rewrite (`markHistoryRewritten`); a rewrite that removes it drops the carried memories.
 
 Related fixes in this phase:
 - Worker briefing: `composeBrownTaskBriefing` includes the task's stored `relevantMemories` and
@@ -266,8 +285,11 @@ Tests:
 - successful call with a matching memory → result carries the labeled block, IDs recorded, count +1;
 - error result → call block plus a separate "for the error" block from the error query;
 - the same memory from both retrievals on one call → shown once (in the error block);
-- same memory on a later call while an earlier copy is in context → not repeated; after compaction → may
-  return (per the open repeat decision);
+- carried memories: never present in `conversationHistory`; present in the request on their anchor message;
+- a re-hit moves the memory to the newest result (exactly one copy in the request);
+- a memory with no re-hit for 10 turns disappears from the request; compaction removing its anchor drops it;
+- `recordInjections` counts a carry once, a re-hit again;
+- the request copy's anchor `.toolResult` content ends with the block; the saved history's does not;
 - memory tools, `read_tool_output` and orchestration tools → nothing attached;
 - below the worker floor → nothing attached;
 - setting OFF → nothing attached, disabled branch reported;
@@ -294,8 +316,9 @@ Tests:
 4. Phase 1 covered only the one-shot formatter; Smith's block has the same escape hole. Both now share one entry
    formatter.
 5. Phase 6 exempt list lacked the orchestration tools; added.
-6. Phase 6 "no repeats per task (persisted)" contradicted the user's objection; now an open decision with a
-   proposal, and the context cost is stated.
+6. Phase 6 "no repeats per task (persisted)" contradicted the user's objection. Replaced by carried memories
+   (user design 2026-12-16): blocks live outside the saved history, on the newest result that retrieved them,
+   moving on re-hit and expiring after 10 turns.
 7. Validation steps were numbered 5a before 5; renumbered.
 
 ## Validation (all phases)
