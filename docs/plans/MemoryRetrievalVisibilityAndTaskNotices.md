@@ -124,7 +124,9 @@ Tests:
 ## Phase 3 — `task_update` goes to the agent that started the task
 
 Rule: a child task's updates go to its coordinator's worker while the coordinator is coordinating
-(`AgentTask.isCoordinatingChildren`, the same predicate `CoordinatorTaskBriefing.route` uses). Otherwise —
+(`AgentTask.isCoordinatingChildren`). `CoordinatorTaskBriefing.route` does not exist (only
+`routingDescription(coordinator:)`); add `route(for:coordinator:)` returning a typed recipient and make
+`routingDescription` use it (Antigravity #13). Otherwise —
 including when the coordinator has ended — to Smith, as today.
 
 - `TaskUpdateTool`: resolve the recipient through one function (next to `CoordinatorTaskBriefing.route`),
@@ -240,8 +242,9 @@ Design:
 - Silence is reported, once: if a running child had NO activity in the window, the digest says so
   ("no activity for N min — possibly stuck"). To avoid the loop Smith's digest hit, a child already reported
   silent is not reported again until it shows activity; if nothing new is reportable, no wake.
-- Guidance with the digest: act only if something looks wrong (stuck, off-track, repeating failures); then ask
-  the child, or stop it; otherwise call `wait_for_child_tasks` again. Do not poll.
+- Guidance with the digest: act only if something looks wrong (stuck, off-track, repeating failures); then
+  inspect the child with `get_task_details` or escalate with `request_help`; otherwise call
+  `wait_for_child_tasks` again. Do not poll. (Brown has no tool to message or stop a child; Antigravity #4.)
 - Update `wait_for_child_tasks`' description and Brown's prompt: it also wakes for the periodic digest.
 
 Tests:
@@ -300,6 +303,19 @@ the same calls.
   - The transcript's tool-output row is unchanged except for typed metadata carrying the memory IDs.
   - The block is appended to the anchor's `.toolResult(content:)` text in the request copy, so every provider
     adapter encodes it unchanged; no per-provider code.
+  - Preserved thinking (Antigravity #1, verified in AnthropicProvider.swift ~325): Anthropic checks each
+    replayed thinking block against everything before it, so a move or expiry (an edit of an earlier message)
+    invalidates the thinking blocks after that message. On `api.anthropic.com` the request carries
+    `block_binding: drop_block` and the API drops them (reasoning lost, no error). Other Anthropic-compatible
+    endpoints get no `block_binding` and would return 400, which stops the agent. Rules:
+    - in the request copy, when an anchor before an assistant turn was edited and the endpoint does not get
+      `block_binding`, strip that turn's preserved thinking blocks (`continuation.anthropicThinkingBlocks`)
+      so the request stays valid;
+    - task-level (briefing) carried memories are PINNED to the briefing anchor: they never move or expire;
+      only a context rebuild replaces them (an edit at history index 1 would invalidate all thinking and the
+      whole cached prefix);
+    - moves and expiries due in the same turn are applied together, so each turn edits at most one earlier
+      point.
   - Prompt caching: a move or an expiry changes an earlier message, so the cached prefix breaks from that
     message on. Moves happen on re-hits only, expiries at most once per memory. Measure cache reads/writes on
     a real task before defaulting this on; if expiries prove costly, expire in batches.
@@ -424,6 +440,62 @@ above: #1–#19. Also:
   request; per-task attribution changes that). Validation step 3 isolates retrieval sources before checking
   `injectionCount`; step 5 compares captured provider input with `contextSnapshot()` and reconstruction input,
   not the transcript. `AppViewModel` changes need app-target coverage (package tests cannot reach it).
+
+## Antigravity review (2026-12-16)
+
+16 findings (4 blockers, 8 major, 4 minor), read-only run; #1 verified in the provider code. #1, #4, #13 are
+fixed in the phases above. The rest are requirements on the implementation:
+- #2 Discarding an obsolete digest at consumption: `NotificationBroker.withdraw` skips LEASED deliveries, so a
+  drained digest cannot be withdrawn. Add a lease-generation-checked drop (like `reclaimQueued`) that settles
+  it `.dropped(.withdrawn)`; `drainQueuedNotifications` filters obsolete digests first and only sets
+  `hasUnprocessedInput`, clears the park or appends history when a live delivery remains.
+- #3 Run-loop order (AgentActor ~1707–1860): auto-context, history reset, message drain, notification drain and
+  `pruneHistoryIfNeeded` all run before `messagesForLLM` is built. Smith's retrieval runs AFTER the drain,
+  debounce and prune, anchored on the final user message. A rebuild that keeps `lastExchange` REMAPS anchors
+  inside it to their new indexes instead of dropping them (otherwise a just-retrieved hit is wiped before the
+  worker sees it). `recordInjections` moves to the shared send-time hook.
+- #5 Phase 3 durability: `TaskEffectRecord` is keyed on status transitions and cannot carry updates. Add a
+  durable pending-update-delivery list on `AgentTask` (keyed by `TaskUpdate.id`), written atomically in
+  `TaskStore.addUpdate`, drained by `deliverReadyTaskEffects()`. `TaskUpdateTool` checks for Smith only on the
+  Smith branch. `drainQueuedNotifications` assembles attachments (`AttachmentInjection.assemble`) and merges
+  consecutive `.user` turns, for Brown and for Smith reroutes; the payload holds the clean update body and
+  attachment IDs, so the receiver's own guidance is rendered (coordinator vs Smith).
+- #6 Seeding paths: `ProvideHelpTool` and `returnRejectionsToWorker` post the briefing as a channel message and
+  cannot reach actor-private state. One runtime method (on `ToolContext` for `ProvideHelpTool`) delivers
+  briefing + attachments + carried-memory seeds to the spawned actor and sets the first-turn acknowledgement;
+  every start/respawn path uses it. `forceAggressivePrune` has no briefing and is not a seeding path.
+- #7 `rebuildContextFromTask` must include carried size in its budget (else three rebuilds terminate the
+  worker), drop carried briefing memories when over budget, and not re-seed them on `.contextOverflow` or
+  `.serverMemoryExhaustion` rebuilds.
+- #8 Parallel calls: post tool-output rows after batch-order resolution, or define their metadata as the raw
+  per-call hits. Post a minimal tool-output row for an empty result that carried memories. Calls that did not
+  execute (security denial, reviewer unavailable/cancelled) get no retrieval at all.
+- #9 Digest data: pass an explicit `taskID` at SecurityEvaluator ~1173/~1195 and AgentActor ~2832/~3188/~3234/
+  ~3652; count denials only for `attributedRole == .brown` (validator reviews are stamped with the child's
+  task); compute "time since last tool call" from per-task last activity, not the window; a child parked on its
+  own children or in a provider wait is reported as waiting, not stuck.
+- #10 Settings: `OrchestrationSettings` itself is synthesized `Codable` too: explicit `init(from:)` for it and
+  `RetrievalSettings` and their overrides; OFF is `0` (or a `.disabled | .minutes(Int)` enum) so `nil` means only
+  "inherit"; `OrchestrationSettingsOverride.isEmpty` gains the new field (and the missing `autoRunNextTask`,
+  `autoRunInterruptedTasks`).
+- #11 Provenance: failed and cancelled scoping carry provenance on `ToolScopingResult`; ABORT posts two security
+  rows today (SecurityEvaluator ~1165 and the caller) — stamp both or post one; a dynamic criterion's prepare and
+  per-item runs issue the same query (the item is not in it): define whether each run counts.
+- #12 DECISION for the user: `search_memory` is pre-cleared for Smith but not for Brown, so with it on by default
+  every worker search still costs a Security Agent review. Proposal: add it to
+  `SecurityEvaluator.autoApprovedToolsByRole[.brown]` (read-only local search).
+- #14 A third unescaped formatter: Smith's cold-start resume instruction (OrchestrationRuntime ~4670–4698)
+  renders memories raw — route it through the shared entry formatter. Document `relevantContext` in
+  `composeValidatorSystemPrompt`. Define a capped `InjectedMemorySnapshot` (preview ~200 chars + hash) and give
+  `EvaluationRecordRow` / `VerdictTranscripts` a memory-status lookup.
+- #15 `CoordinatorTaskBriefing.stallDescription(.workerSelfTerminated)` is unreachable (that cause only writes
+  `.failed`); move it to the nil arm and cover self-termination in the `.failed` arm.
+- #16 Tests: `applyPendingModelChange` (also appends a switch note and does not mark usage stale) with carried
+  anchors; token accounting on the usage-baseline path, not only the cold estimate; assert BOTH
+  `LLMTurnRecord.contextSnapshot` (has carried blocks) and `AgentActor.contextSnapshot()` / compaction input (do
+  not); the transcript-only row is rejected by `smithAcceptsMessage` and `ingestChannelMessage` and still shown by
+  `TranscriptFilter`; provider wire tests for preserved thinking (Anthropic and a third-party Anthropic-compatible
+  endpoint).
 
 ## Validation (all phases)
 
