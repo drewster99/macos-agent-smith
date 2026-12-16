@@ -33,7 +33,7 @@ final class AppViewModel {
     let bottomTranscriptProvider: FilteredTranscriptProvider
 
     /// The task whose transcript the top pane shows. `nil` = nothing selected (top pane shows a
-    /// "Select a task" prompt). Set by clicking a task in the sidebar; auto-set when a task starts.
+    /// "Select a task" prompt). Child tasks are selected only by the user.
     /// Its `didSet` repoints `topTranscriptProvider`'s filter to `.task(id)` (or match-nothing).
     var selectedTaskID: UUID? {
         didSet {
@@ -217,14 +217,14 @@ final class AppViewModel {
         activeTaskList = tasks.filter { $0.disposition == .active }
     }
 
-    /// Auto-selects a task the instant it enters flight (starting/running), so the top pane follows the
-    /// work — whether the user, Smith's auto-advance, or a scheduled run kicked it off. Fires only on
-    /// the transition INTO flight (a task already running in `previous` is not re-selected), so a live
-    /// task's ordinary updates don't keep stealing the selection.
+    /// Follow top-level starts without interrupting the transcript the user is reading
+    /// each time a worker launches a child. Template runs still count as top-level starts.
     private func autoSelectNewlyStartedTask(previous: [AgentTask]) {
         let inFlight: Set<AgentTask.Status> = [.starting, .running]
         let alreadyInFlight = Set(previous.filter { inFlight.contains($0.status) }.map(\.id))
-        if let justStarted = tasks.first(where: { inFlight.contains($0.status) && !alreadyInFlight.contains($0.id) }) {
+        if let justStarted = tasks.first(where: {
+            $0.coordinatorTaskID == nil && inFlight.contains($0.status) && !alreadyInFlight.contains($0.id)
+        }) {
             selectedTaskID = justStarted.id
         }
     }
