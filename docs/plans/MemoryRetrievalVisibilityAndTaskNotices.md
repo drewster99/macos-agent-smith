@@ -1,7 +1,7 @@
 # Memory retrieval visibility, and task notices to the agent that owns the task
 
-Status: PLANNED (2026-12-11), revised after a recheck on 2026-12-16 (see "Recheck 2026-12-16"). Nothing
-implemented yet.
+Status: APPROVED for implementation (2026-12-16), after two author rechecks, a Codex review and an Antigravity
+review (all findings verified in the code). Implement phase by phase; each phase rechecked and committed.
 
 ## Why
 
@@ -433,8 +433,8 @@ above: #1–#19. Also:
   can collide on reused ids), and compares cache reads/writes against a control run.
 - #21 `ToolCallRetrievalEvalRunner`: rerun with the production query builder and the production gate (gate
   before limit, MemoryStore.swift ~1052), samples keyed by occurrence, not request ID.
-- #22 Existing tests pin today's behavior and must change with the plan — NEEDS THE USER'S PERMISSION before any
-  edit: `UserTaskActionAutoContextTests.rawValuesArePinned` (pins every `UserTaskAction` case; `.created` adds
+- #22 Existing tests pin today's behavior and must change with the plan — the user GRANTED permission
+  (2026-12-16) to update exactly these three, only as the plan requires: `UserTaskActionAutoContextTests.rawValuesArePinned` (pins every `UserTaskAction` case; `.created` adds
   one), `TaskEffectTests.unbriefedCauses` (lists `.workerSelfTerminated` as silent; the new test must use the
   legal `.running → .failed` transition), `BrownActivityDigestTests` (expects a digest from an unattributed tool
   request; per-task attribution changes that). Validation step 3 isolates retrieval sources before checking
@@ -481,9 +481,8 @@ fixed in the phases above. The rest are requirements on the implementation:
 - #11 Provenance: failed and cancelled scoping carry provenance on `ToolScopingResult`; ABORT posts two security
   rows today (SecurityEvaluator ~1165 and the caller) — stamp both or post one; a dynamic criterion's prepare and
   per-item runs issue the same query (the item is not in it): define whether each run counts.
-- #12 DECISION for the user: `search_memory` is pre-cleared for Smith but not for Brown, so with it on by default
-  every worker search still costs a Security Agent review. Proposal: add it to
-  `SecurityEvaluator.autoApprovedToolsByRole[.brown]` (read-only local search).
+- #12 User decision 2026-12-16: LEAVE AS IS. Brown's explicit `search_memory` calls stay reviewed by the Security
+  Agent; this does not affect injected (carried) memories, which the runtime retrieves without a tool call.
 - #14 A third unescaped formatter: Smith's cold-start resume instruction (OrchestrationRuntime ~4670–4698)
   renders memories raw — route it through the shared entry formatter. Document `relevantContext` in
   `composeValidatorSystemPrompt`. Define a capped `InjectedMemorySnapshot` (preview ~200 chars + hash) and give
