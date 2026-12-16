@@ -4118,32 +4118,6 @@ public actor AgentActor {
 
     // MARK: - Auto-memory context (Smith)
 
-    /// Opening delimiter of the auto-memory block, closed by `[/AUTO_MEMORY_CONTEXT]`.
-    ///
-    /// The block is appended AFTER the user's own text, separated by a blank line, inside the
-    /// USER turn itself (`injectAutoMemoryContextIfNeeded` mutates Smith's local copy of the
-    /// pending message; the `ChannelMessage` in the transcript is untouched). Retrieved memory
-    /// content is arbitrary stored text, and grafting it into a user turn unmarked would present
-    /// it to Smith as something the person said — a memory phrased as an instruction would read
-    /// as one. The pair, plus the system note the block opens with, is what draws that line. Keep
-    /// them whatever the retrieval cadence: this is a prompt-injection boundary, not bookkeeping.
-    ///
-    /// Contents are verbatim and uncapped — each hit carries its FULL memory content and ALL its
-    /// tags (`formatAutoMemoryContextBlock`). Only the number of hits is bounded, by the search's
-    /// `memoryLimit`. So the block's context cost scales with how long the matched memories are,
-    /// which is a separate budget from the retrieval latency.
-    ///
-    /// Retrieval runs on EVERY user message — each message is its own question and deserves its
-    /// own memories. It stays affordable because a user-message retrieval searches memories only
-    /// (see `injectAutoMemoryContextIfNeeded`), which is one query embedding rather than two.
-    private static let autoMemoryContextMarker = "[AUTO_MEMORY_CONTEXT]"
-
-    private static let autoMemoryContextDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter
-    }()
-
     /// Smith-only: searches semantic memory and prior tasks for the latest pending user message
     /// and appends the results to that message before it enters Smith's LLM context.
     ///
@@ -4190,7 +4164,7 @@ public actor AgentActor {
             return
         }
 
-        let block = formatAutoMemoryContextBlock(results: results)
+        let block = Self.formatAutoMemoryContextBlock(results: results)
 
         // Mutate the agent's local copy of the pending message so the appended block ends up
         // in the formatted text passed to the LLM. The original ChannelMessage in the channel
@@ -4242,34 +4216,29 @@ public actor AgentActor {
         ))
     }
 
-    /// Formats the auto-attached memory + prior tasks block. Layout mirrors `SearchMemoryTool`'s
-    /// output so Smith sees a familiar shape, with an explicit framing note that the user did
-    /// not author this section.
-    private func formatAutoMemoryContextBlock(results: SemanticSearchResults) -> String {
+    /// Formats the auto-attached memory + prior tasks block, with an explicit framing note that the
+    /// user did not author this section. The markers are `MemoryContextBoundary.autoMemory`; the
+    /// entries come from `MemoryContextEntryFormatter`, which neutralizes any boundary marker inside
+    /// stored text so a memory cannot close the block early and speak as the user.
+    static func formatAutoMemoryContextBlock(results: SemanticSearchResults) -> String {
         var lines: [String] = []
-        lines.append(Self.autoMemoryContextMarker)
+        lines.append(MemoryContextBoundary.autoMemory.opening)
         lines.append("*System note: relevant memories were auto-attached based on the user's message above. Consider this background before creating a task or answering. Prior-task summaries are NOT searched here — those are retrieved when a task is created or started — so their absence means nothing was looked for, not that nothing was relevant. The user did not write any of the text inside this block.*")
 
         if !results.memories.isEmpty {
             lines.append("")
             lines.append("## Relevant Memories")
-            for (index, result) in results.memories.enumerated() {
-                let tagText = result.memory.tags.isEmpty ? "" : " [tags: \(result.memory.tags.joined(separator: ", "))]"
-                lines.append("\(index + 1). (similarity: \(String(format: "%.2f", result.similarity))) \(result.memory.content)\(tagText)")
-            }
+            lines.append(contentsOf: MemoryContextEntryFormatter.memoryLines(results.memories))
         }
 
         if !results.taskSummaries.isEmpty {
             lines.append("")
             lines.append("## Relevant Prior Tasks")
             lines.append("*These are summaries only — use `get_task_details` with the `task_ids` parameter (max 10) to fetch full details if a prior task seems directly relevant.*")
-            for (index, result) in results.taskSummaries.enumerated() {
-                let dateStr = Self.autoMemoryContextDateFormatter.string(from: result.summary.createdAt)
-                lines.append("\(index + 1). (similarity: \(String(format: "%.2f", result.similarity)), status: \(result.summary.status.rawValue), date: \(dateStr), task_id: \(result.summary.id.uuidString)) **\(result.summary.title)**: \(result.summary.summary)")
-            }
+            lines.append(contentsOf: MemoryContextEntryFormatter.priorTaskLines(results.taskSummaries))
         }
 
-        lines.append("[/AUTO_MEMORY_CONTEXT]")
+        lines.append(MemoryContextBoundary.autoMemory.closing)
         return lines.joined(separator: "\n")
     }
 
