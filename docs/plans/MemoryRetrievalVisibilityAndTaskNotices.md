@@ -34,6 +34,9 @@ A code and log review on 2026-12-11 found:
   every 15 minutes (Phase 5).
 - Workers get memory hits tied to their tool calls and results; the worker briefing includes the task's
   stored memories and prior tasks; `search_memory` is approved for workers by default (Phase 6).
+- (2026-12-16) Carried memories: memory blocks are never saved in an agent's history; each sits on the newest
+  result (worker) or user message (Smith) that retrieved it, moves on a re-hit, and is dropped after 10 turns
+  without one. Applies to workers' tool-call hits and to Smith's per-user-message auto-context.
 
 ## Phase 1 — Labeled memory block for one-shot evaluation prompts
 
@@ -264,7 +267,7 @@ the same calls.
 - The oversized-result spill (`ToolResultCap`) applies to the tool's own output only; the memory block is
   appended after capping so it is never spilled away.
 
-Smith uses the same mechanism (recommended 2026-12-16, pending the user's yes): Smith's
+Smith uses the same mechanism (user decision 2026-12-16): Smith's per-user-message
 `[AUTO_MEMORY_CONTEXT]` block is today appended to the pending user message and stays in
 `conversationHistory` until compaction, piling up a block per user message. With carried memories it anchors on
 the user message that retrieved it, moves on re-hit, and expires after 10 turns. One mechanism for both roles.
