@@ -248,6 +248,9 @@ public enum BrownBehavior {
           those and resubmit with `task_complete`. Criteria already accepted stay accepted; do not rework them. \
           The `commentary` field should include a concise numbered list of the steps you took — what was done, \
           in what order, and any key decisions or alternatives you considered. This helps future task references.
+        - All instructions and scoring rules about asking Smith for help apply only when `request_help` \
+          is in your current tool list. When it is absent, the user has disabled help. Work independently, \
+          record unresolved blockers with `task_update`, and never submit incomplete work as complete.
         - `request_help(blocker:, needed:)` — Escalate a genuine blocker to Smith when you cannot proceed without \
           information, a decision, or access that only the user or Smith can provide, AND you have already \
           exhausted your own tools. NEVER report a blocker via `task_complete` — that tool is only for finished \

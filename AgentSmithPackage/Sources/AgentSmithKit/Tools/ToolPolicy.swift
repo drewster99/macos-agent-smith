@@ -36,7 +36,10 @@ public enum ToolPolicy: String, Codable, Sendable, Hashable, CaseIterable {
     /// `read_tool_output` is here because the runtime itself tells a worker to call it whenever a
     /// result is too large (`ToolResultCap`); scoping judges what a task's description calls for and
     /// cannot foresee that.
-    public static let workerToolsApprovedByDefault: Set<String> = ["save_memory", ReadToolOutputTool.toolName]
+    /// A blocker can arise on any task, so help is available unless the user opts out.
+    public static let workerToolsApprovedByDefault: Set<String> = [
+        "save_memory", ReadToolOutputTool.toolName, RequestHelpTool.toolName
+    ]
 
     /// The policy in force for `tool`: the user's global entry if there is one, else the built-in
     /// default, else `.default`. The one definition every reader (engine and UI) uses.

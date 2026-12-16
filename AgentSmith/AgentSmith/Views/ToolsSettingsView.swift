@@ -14,7 +14,7 @@ import AgentSmithKit
 struct ToolsSettingsView: View {
     @Bindable var shared: SharedAppState
 
-    /// Lifecycle tools that are always available and not user-controllable.
+    /// Lifecycle tools without global controls.
     private static let forcedLifecycle: Set<String> = [
         "task_acknowledged", "task_update", "task_complete", "request_help", "report_precondition_unmet", "reply_to_user"
     ]
@@ -51,7 +51,7 @@ struct ToolsSettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Tool Availability")
                 .font(AppFonts.sectionHeader)
-            Text("Override the security agent's automatic decision for the worker. “Always” makes a tool available unless a task turns it off (in its detail window), “Never” removes it from every task — no per-task setting can bring it back — and “Default” defers to per-task scoping. A server's control sets all of its tools at once. Changes apply immediately. Lifecycle tools are always available and not shown.")
+            Text("Override the security agent's automatic decision for the worker. “Always” makes a tool available unless a task turns it off (in its detail window), “Never” removes it from every task — no per-task setting can bring it back — and “Default” defers to per-task scoping. A server's control sets all of its tools at once. Changes apply immediately. Lifecycle tools are hidden here. You can turn off request_help in an individual task’s Tools section.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

@@ -37,7 +37,7 @@ public actor AgentActor {
     private var approvedToolNames: Set<String> = []
     /// Whether the worker has acknowledged its task yet — gates which forced lifecycle tools
     /// are exposed. Acknowledgement itself is a runtime action (no tool); once done, the post-ack
-    /// tools `task_update` / `task_complete` / `request_help` become available.
+    /// tools `task_update` / `task_complete` become available.
     private var taskAcknowledged = false
     /// Fingerprint of the set the last scoping judged — the candidates minus withheld (Never)
     /// tools. A change (MCP added/removed/redefined, a Never set or lifted) triggers a fresh
@@ -1636,21 +1636,14 @@ public actor AgentActor {
     /// Forces the small set of trusted built-in lifecycle tools available regardless of the
     /// security verdict, so the task lifecycle always functions. Phased on acknowledgement:
     /// acknowledgement itself is a runtime action (no tool), so once it has happened the
-    /// post-ack tools `task_update` / `task_complete` / `request_help` become available.
+    /// post-ack tools `task_update` / `task_complete` become available.
     /// `reply_to_user` is forced throughout but remains gated by its own `isAvailable(in:)`
     /// context check (user-has-messaged) at the definition/dispatch sites. Forcing is a
     /// deliberate security bypass applied ONLY to these trusted built-ins.
-    ///
-    /// `save_memory` is forced throughout for the same reason: the system prompt (Smith's and
-    /// Brown's alike) makes calling it *mandatory* whenever a memory trigger fires, so preflight
-    /// tool scoping — a judgment call about what a task's description makes "relevant" — must
-    /// never be able to leave an agent unable to comply with its own unconditional instructions.
-    /// It is still a real security-reviewed call per `SecurityEvaluator.autoApprovedToolsByRole`
-    /// (not auto-approved there); forcing only guarantees it is ON THE MENU.
     private func applyForcedLifecycleFlags() {
         toolRegistry.setForcedAvailable("task_update", taskAcknowledged)
         toolRegistry.setForcedAvailable("task_complete", taskAcknowledged)
-        toolRegistry.setForcedAvailable("request_help", taskAcknowledged)
+        toolRegistry.setContextUnavailable(RequestHelpTool.toolName, !taskAcknowledged)
         toolRegistry.setForcedAvailable("report_precondition_unmet", taskAcknowledged)
         toolRegistry.setForcedAvailable("reply_to_user", true)
     }

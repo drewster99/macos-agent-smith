@@ -2374,7 +2374,7 @@ private struct TaskDetailScopeRows: View {
     /// The editor is offered while the contract can still matter — before or between runs, and
     /// always for a template.
     private var showsToolOverride: Bool {
-        task.approvedTools != nil || task.status.isRunnable
+        task.approvedTools != nil || task.status.isRunnable || task.status == .running
             || task.status == .scheduled || task.isTemplate
     }
 

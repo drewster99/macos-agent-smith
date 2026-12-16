@@ -9,7 +9,9 @@ import Foundation
 /// `helpRequest`, so Smith answers via `provide_help`. Round-trip: submit, go idle, wake on Smith's
 /// reply. (Completed work goes through `task_complete` → acceptance validation, never Smith.)
 public struct RequestHelpTool: AgentTool {
-    public let name = "request_help"
+    /// Shared by the worker policy and the final check before parking a task.
+    public static let toolName = "request_help"
+    public let name = Self.toolName
     public let toolDescription = """
         Escalate a blocker to Smith when you genuinely cannot proceed without information, a \
         decision, or access that only the user or Smith can provide — and you have already \

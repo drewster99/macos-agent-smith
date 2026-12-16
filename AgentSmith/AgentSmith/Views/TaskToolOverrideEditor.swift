@@ -15,7 +15,7 @@ struct TaskToolOverrideEditor: View {
     @State private var expanded = false
 
     private static let forcedLifecycle: Set<String> = [
-        "task_acknowledged", "task_update", "task_complete", "request_help", "report_precondition_unmet", "reply_to_user"
+        "task_acknowledged", "task_update", "task_complete", "report_precondition_unmet", "reply_to_user"
     ]
 
     private enum OverrideState { case auto, on, off }
@@ -102,7 +102,7 @@ struct TaskToolOverrideEditor: View {
                         ForEach(group.tools, id: \.self) { row($0) }
                     }
                 }
-                Text("“Auto” follows the security agent. “On”/“Off” are your overrides — they persist and won't be undone by re-evaluation. A server's control sets every tool it advertises at once. A tool set to Never in Settings › Tools stays off whatever you choose here.")
+                Text("“Auto” keeps request_help on by default. Choose “Off” to prevent new help requests to Smith for this task. Other tools follow their default policies and security scoping. “On”/“Off” are your overrides — they persist and won't be undone by re-evaluation. A server's control sets every tool it advertises at once. A tool set to Never in Settings › Tools stays off whatever you choose here.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)

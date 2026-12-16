@@ -3062,6 +3062,8 @@ public actor TaskStore {
     @discardableResult
     public func requestHelp(id: UUID, request: String) -> Bool {
         guard var task = tasks[id] else { return false }
+        // A worker may have started its turn before the user disabled help.
+        guard task.userToolOverrides?[RequestHelpTool.toolName] != false else { return false }
         if task.status == .awaitingHelp { return task.helpRequest == request }
         let change = changeStatus(of: &task, to: .awaitingHelp, cause: .helpRequested)
         if case .refused = change { return false }
