@@ -386,8 +386,10 @@ Tests:
 
 1. Phase 6 was still the pre-measurement design (reuse the security search). Replaced with the call-only query
    (data from `ToolCallRetrievalEvalRunner`, 1000 Brown calls, 2026-12-12).
-2. Phase 3 would have moved child updates off the channel, hiding them from the user. The channel row stays.
-3. Phase 5 assumed per-task attribution the channel does not carry; it now maps `agentID` via `assigneeIDs`.
+2. Phase 3 would have moved child updates off the channel, hiding them from the user. The channel row stays
+   (transcript-only for coordinated children, per the Codex review #1).
+3. Phase 5 per-task attribution. (This recheck wrongly said the channel carries no task ID and proposed
+   `assigneeIDs`; corrected by the Codex review #3: messages carry a stamped `taskID`.)
 4. Phase 1 covered only the one-shot formatter; Smith's block has the same escape hole. Both now share one entry
    formatter.
 5. Phase 6 exempt list lacked the orchestration tools; added.
