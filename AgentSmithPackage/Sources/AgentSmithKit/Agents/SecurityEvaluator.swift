@@ -60,10 +60,24 @@ public struct SecurityDisposition: Sendable, Equatable {
     public let outcome: Outcome
     /// Explanation for humans and for the blocked agent. Nothing branches on it.
     public let message: String?
+    /// The stored memories and prior tasks that were in the Security Agent's prompt for this
+    /// decision. Travels WITH the disposition so every producer of a review row stamps what the
+    /// verdict actually saw — reviews run in parallel, so nothing may look it up afterwards.
+    /// `.nothingRetrieved` for every outcome reached without an LLM prompt (auto-approval, review disabled,
+    /// backend known down, no evaluator), which is why it is the initializer's default: those
+    /// dispositions genuinely carried no retrieved context. The evaluator attaches the real value
+    /// with `carrying(retrievedContext:)` on every path that built a prompt.
+    public let retrievedContext: RetrievedMemoryProvenance
 
-    public init(outcome: Outcome, message: String? = nil) {
+    public init(outcome: Outcome, message: String? = nil, retrievedContext: RetrievedMemoryProvenance = .nothingRetrieved) {
         self.outcome = outcome
         self.message = message
+        self.retrievedContext = retrievedContext
+    }
+
+    /// This disposition, stamped with the context its prompt carried.
+    func carrying(retrievedContext: RetrievedMemoryProvenance) -> SecurityDisposition {
+        SecurityDisposition(outcome: outcome, message: message, retrievedContext: retrievedContext)
     }
 
     /// The ONE thing that gates execution. Fail-closed by construction: a new case has to be
@@ -174,6 +188,12 @@ public struct EvaluationRecord: Sendable, Identifiable, Equatable {
     public let executionOutcome: ToolExecutionOutcome
     /// The tool call ID for tracking execution status.
     public let toolCallID: String
+
+    /// The memories and prior tasks that were in `prompt`. Read from the disposition, which is the
+    /// one place the evaluator attaches them, so the record and the posted row cannot disagree.
+    public var retrievedContext: RetrievedMemoryProvenance { disposition.retrievedContext }
+    public var retrievedMemoryIDs: [UUID] { retrievedContext.memoryIDs }
+    public var retrievedTaskSummaryIDs: [UUID] { retrievedContext.taskSummaryIDs }
     
     public init(
         timestamp: Date,
@@ -219,11 +239,15 @@ public struct ToolScopingResult: Sendable {
     /// `true` even when `approvedNames` is empty: that is a deliberate "block everything"
     /// refusal, which is a different situation from a failed evaluation.
     public let succeeded: Bool
+    /// The memories and prior tasks that were in the scoping prompt — on a failed or cancelled pass
+    /// too, whenever a prompt was built. `.nothingRetrieved` when the pass ended before retrieval ran.
+    public let retrievedContext: RetrievedMemoryProvenance
 
-    public init(approvedNames: Set<String>, rawResponse: String, succeeded: Bool) {
+    public init(approvedNames: Set<String>, rawResponse: String, succeeded: Bool, retrievedContext: RetrievedMemoryProvenance) {
         self.approvedNames = approvedNames
         self.rawResponse = rawResponse
         self.succeeded = succeeded
+        self.retrievedContext = retrievedContext
     }
 }
 
@@ -526,8 +550,9 @@ actor SecurityEvaluator {
     /// default (review on) so a runtime that never wires it evaluates every call.
     private let reviewsToolCalls: @Sendable (AgentRole) async -> Bool
     /// Resolved retrieval entry point (Orchestration settings) for the security paths — scoping and
-    /// per-call review. Default no-op so a runtime that never wires it retrieves nothing.
-    private let retrieveContext: @Sendable (RetrievalSource, String) async -> SemanticSearchResults
+    /// per-call review — together with the injection accounting for what it returns. `.disabled` for
+    /// a runtime that never wires it: nothing is retrieved, so nothing is counted.
+    private let memoryAccess: EvaluationMemoryAccess
 
     public init(
         provider: any LLMProvider,
@@ -558,7 +583,7 @@ actor SecurityEvaluator {
             return false
         },
         reviewsToolCalls: @escaping @Sendable (AgentRole) async -> Bool = { _ in true },
-        retrieveContext: @escaping @Sendable (RetrievalSource, String) async -> SemanticSearchResults = { _, _ in SemanticSearchResults(memories: [], taskSummaries: []) },
+        memoryAccess: EvaluationMemoryAccess = .disabled,
         providerWaitBoard: ProviderWaitBoard? = nil
     ) {
         self.providerWaitBoard = providerWaitBoard
@@ -581,7 +606,7 @@ actor SecurityEvaluator {
         self.hasToolSucceeded = hasToolSucceeded
         self.hasToolFailed = hasToolFailed
         self.reviewsToolCalls = reviewsToolCalls
-        self.retrieveContext = retrieveContext
+        self.memoryAccess = memoryAccess
     }
 
     /// Switches the Security Agent model this evaluator calls — a retune or a different model. Safe
@@ -621,19 +646,22 @@ actor SecurityEvaluator {
     /// transcript had no trace of why a worker lacked a tool. Scoping is the WORKER's task-start
     /// pass, so it is addressed to Brown; Brown's own channel filter drops it (`.toolScopeReview`).
     private func postToolScopeResult(approved: Set<String>, candidates: Set<String>, taskTitle: String,
-                                     taskID: UUID?, model stampModel: SecurityEvaluatorModel) async {
+                                     taskID: UUID?, retrievedContext: RetrievedMemoryProvenance,
+                                     model stampModel: SecurityEvaluatorModel) async {
         let notApproved = candidates.subtracting(approved).sorted()
         var content = "Security Agent → Brown: tool scope for \"\(taskTitle)\" — approved \(approved.count) of \(candidates.count) tools."
         if !notApproved.isEmpty {
             content += "\nNot approved: \(notApproved.joined(separator: ", "))"
         }
+        var metadata: [String: AnyCodable] = [
+            "messageKind": .kind(.toolScopeReview),
+            "agentRole": .string(AgentRole.brown.rawValue)
+        ]
+        ChannelMessage.stampingRetrievedMemoryContext(retrievedContext, into: &metadata)
         await postToChannel(ChannelMessage(
             sender: .system,
             content: content,
-            metadata: [
-                "messageKind": .kind(.toolScopeReview),
-                "agentRole": .string(AgentRole.brown.rawValue)
-            ]
+            metadata: metadata
         ), taskID: taskID, model: stampModel)
     }
 
@@ -872,7 +900,12 @@ actor SecurityEvaluator {
         // default). Runs only on a REAL review — the two auto-approve fast paths above returned already,
         // so auto-approved calls never pay for it.
         let reviewQuery = "\(toolName) \(toolParams) \(taskTitle ?? "") \(taskDescription ?? "")"
-        let reviewRetrieval = await retrieveContext(.securityToolReview, reviewQuery).formattedForInjection()
+        let reviewResults = await memoryAccess.retrieve(.securityToolReview, reviewQuery)
+        // What this prompt carries, kept as an immutable value and returned with the disposition on
+        // EVERY exit below that built the prompt — verdict, cancellation, or reviewer unavailable.
+        let retrievedContext = RetrievedMemoryProvenance(reviewResults)
+        let reviewRetrieval = reviewResults.formattedForInjection()
+        let injectionAccounting = MemoryInjectionAccounting(recordInjections: memoryAccess.recordInjections)
 
         let evalPrompt = await buildEvalPrompt(
             toolName: toolName,
@@ -980,7 +1013,7 @@ actor SecurityEvaluator {
                     // wedge the breaker open — blocking every tool call in the app — until the
                     // lease lapsed.
                     await backendHealth?.abandonProbe(probeToken)
-                    let disposition = SecurityDisposition(outcome: .reviewCancelled, message: "Evaluation cancelled")
+                    let disposition = SecurityDisposition(outcome: .reviewCancelled, message: "Evaluation cancelled", retrievedContext: retrievedContext)
                     recordEvaluation(toolName: toolName, toolParams: toolParams, taskTitle: taskTitle, prompt: evalPrompt, response: "(cancelled)", disposition: disposition, startTime: startTime)
                     return disposition
                 }
@@ -1117,6 +1150,10 @@ actor SecurityEvaluator {
 
             emitTurnRecord(response: response, request: request, callStart: callStart, latencyMs: callLatencyMs, annotation: callAnnotation, model: model)
 
+            // The model received the prompt: count its memories, once for this evaluation however
+            // many evidence rounds or parse retries follow (`MemoryInjectionAccounting`).
+            await injectionAccounting.recordDelivery(of: retrievedContext)
+
             // The backend answered. Close the breaker here rather than at the verdict — reachability
             // is about the transport, and an unparseable answer is still an answer.
             await backendHealth?.recordReachable(probeToken: probeToken)
@@ -1127,7 +1164,7 @@ actor SecurityEvaluator {
 
             let responseText = response.text ?? ""
 
-            guard let disposition = parseDisposition(responseText, toolName: toolName, parsedParams: parsedParams, agentRoleName: agentRoleName) else {
+            guard let parsedDisposition = parseDisposition(responseText, toolName: toolName, parsedParams: parsedParams, agentRoleName: agentRoleName) else {
                 retryCount += 1
 
                 // Post error to channel only after several failures.
@@ -1145,6 +1182,7 @@ actor SecurityEvaluator {
                 continue
             }
 
+            let disposition = parsedDisposition.carrying(retrievedContext: retrievedContext)
             consecutiveEvaluationFailures = 0
             recordEvaluation(toolName: toolName, toolParams: toolParams, taskTitle: taskTitle, prompt: evalPrompt, response: responseText, disposition: disposition, startTime: startTime, toolCallID: toolCallID ?? "")
 
@@ -1162,14 +1200,18 @@ actor SecurityEvaluator {
                 // A bare `ABORT` (no trailing reason) parses to a nil message, but it
                 // must still trigger the system-wide abort.
                 let msg = disposition.message ?? "(no reason given)"
+                // The caller posts its own review row for this call as well; both rows carry the
+                // retrieved context, so whichever one a reader finds names what the verdict saw.
+                var abortMetadata: [String: AnyCodable] = [
+                    "messageKind": .kind(.securityReview),
+                    "securityDisposition": .string("abort"),
+                    "agentRole": .string(AgentRole.securityAgent.rawValue)
+                ]
+                ChannelMessage.stampingRetrievedMemoryContext(retrievedContext, into: &abortMetadata)
                 await postToChannel(ChannelMessage(
                     sender: .system,
                     content: "Security review: ABORT — \(msg)",
-                    metadata: [
-                        "messageKind": .kind(.securityReview),
-                        "securityDisposition": .string("abort"),
-                        "agentRole": .string(AgentRole.securityAgent.rawValue)
-                    ]
+                    metadata: abortMetadata
                 ), model: model)
                 await abort(msg, .securityAgent)
             }
@@ -1230,7 +1272,8 @@ actor SecurityEvaluator {
         }
         let fallback = SecurityDisposition(
             outcome: .reviewerUnavailable(unavailableReason),
-            message: fallbackMessage
+            message: fallbackMessage,
+            retrievedContext: retrievedContext
         )
         let recordedResponse = lastErrorDescription ?? "(parse failure)"
         recordEvaluation(toolName: toolName, toolParams: toolParams, taskTitle: taskTitle, prompt: evalPrompt, response: recordedResponse, disposition: fallback, startTime: startTime, toolCallID: toolCallID ?? "")
@@ -1269,7 +1312,7 @@ actor SecurityEvaluator {
         // registry map-back is identity.
         let candidateNames = Set(candidateTools.map(\.name))
         guard !candidateNames.isEmpty else {
-            return ToolScopingResult(approvedNames: [], rawResponse: "(no candidate tools)", succeeded: true)
+            return ToolScopingResult(approvedNames: [], rawResponse: "(no candidate tools)", succeeded: true, retrievedContext: .nothingRetrieved)
         }
 
         var prompt: String
@@ -1286,11 +1329,17 @@ actor SecurityEvaluator {
             return ToolScopingResult(
                 approvedNames: [],
                 rawResponse: "(could not encode the scoping request: \(error.localizedDescription))",
-                succeeded: false
+                succeeded: false,
+                retrievedContext: .nothingRetrieved
             )
         }
         // Optional retrieved context (Orchestration `.securityScoping`; default off = a cheap no-op).
-        if let block = await retrieveContext(.securityScoping, "\(taskTitle) \(taskDescription)").formattedForInjection() {
+        let scopingResults = await memoryAccess.retrieve(.securityScoping, "\(taskTitle) \(taskDescription)")
+        // Returned on every exit below, success or not: a failed or cancelled pass still built this
+        // prompt, and its record must say what was in it.
+        let retrievedContext = RetrievedMemoryProvenance(scopingResults)
+        let injectionAccounting = MemoryInjectionAccounting(recordInjections: memoryAccess.recordInjections)
+        if let block = scopingResults.formattedForInjection() {
             prompt += "\n\n# Possibly relevant context (memories / prior tasks)\n\(block)"
         }
         let messages: [LLMMessage] = [
@@ -1330,7 +1379,7 @@ actor SecurityEvaluator {
             } catch {
                 emitCallFailure(error, startedAt: callStart, annotation: callAnnotation, model: model)
                 if Task.isCancelled {
-                    return ToolScopingResult(approvedNames: [], rawResponse: ToolScopingResult.cancelledSentinel, succeeded: false)
+                    return ToolScopingResult(approvedNames: [], rawResponse: ToolScopingResult.cancelledSentinel, succeeded: false, retrievedContext: retrievedContext)
                 }
                 lastError = error
                 // Transport failure — own budget, paced retry, and classified. The bespoke
@@ -1393,6 +1442,9 @@ actor SecurityEvaluator {
 
             emitTurnRecord(response: response, request: messages, callStart: callStart, latencyMs: callLatencyMs, annotation: callAnnotation, model: model)
 
+            // Counted once for this pass, on its first response; parse retries do not recount.
+            await injectionAccounting.recordDelivery(of: retrievedContext)
+
             let responseText = response.text ?? ""
             guard let approved = Self.parseScopingResponse(responseText, candidateNames: candidateNames) else {
                 // Parse failure: re-prompt immediately, matching the per-call evaluator. The
@@ -1409,11 +1461,12 @@ actor SecurityEvaluator {
                 response: responseText,
                 approvedNames: approved,
                 candidateCount: candidateNames.count,
+                retrievedContext: retrievedContext,
                 startTime: startTime
             )
             await postToolScopeResult(approved: approved, candidates: candidateNames, taskTitle: taskTitle,
-                                      taskID: UUID(uuidString: taskID), model: model)
-            return ToolScopingResult(approvedNames: approved, rawResponse: responseText, succeeded: true)
+                                      taskID: UUID(uuidString: taskID), retrievedContext: retrievedContext, model: model)
+            return ToolScopingResult(approvedNames: approved, rawResponse: responseText, succeeded: true, retrievedContext: retrievedContext)
         }
 
         // Exhausted retries — the security agent could not produce a usable decision.
@@ -1426,9 +1479,10 @@ actor SecurityEvaluator {
             response: failureText,
             approvedNames: [],
             candidateCount: candidateNames.count,
+            retrievedContext: retrievedContext,
             startTime: startTime
         )
-        return ToolScopingResult(approvedNames: [], rawResponse: failureText, succeeded: false)
+        return ToolScopingResult(approvedNames: [], rawResponse: failureText, succeeded: false, retrievedContext: retrievedContext)
     }
 
     // MARK: - Structured scoping payloads
@@ -1674,11 +1728,13 @@ actor SecurityEvaluator {
         response: String,
         approvedNames: Set<String>,
         candidateCount: Int,
+        retrievedContext: RetrievedMemoryProvenance,
         startTime: Date
     ) {
         let disposition = SecurityDisposition(
             outcome: approvedNames.isEmpty ? .refused(.unsafe) : .approved,
-            message: "Approved \(approvedNames.count)/\(candidateCount) tools: \(approvedNames.sorted().joined(separator: ", "))"
+            message: "Approved \(approvedNames.count)/\(candidateCount) tools: \(approvedNames.sorted().joined(separator: ", "))",
+            retrievedContext: retrievedContext
         )
         recordEvaluation(
             toolName: "(tool scoping)",

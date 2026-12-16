@@ -424,6 +424,11 @@ final class SharedAppState {
     var storedMemories: [MemoryEntry] = []
     /// All stored task summaries, refreshed when the memory store changes.
     var storedTaskSummaries: [TaskSummaryEntry] = []
+    /// Whether each memory / prior task recorded on a verdict is still stored unchanged, edited, or
+    /// deleted. Rebuilt with `storedMemories` / `storedTaskSummaries`, so views ask a dictionary
+    /// rather than hashing the corpus while rendering. Nil until the corpus has loaded: then nothing
+    /// is known, and reading every entry as "deleted" would be false.
+    private(set) var injectedMemoryStatusLookup: InjectedMemoryStatusLookup?
 
     /// Global archived tasks (across all sessions), newest first. Mirrors `inactiveTaskStore`'s
     /// `.archived` bucket so every window's sidebar updates live. Active tasks stay per-session
@@ -1555,8 +1560,11 @@ final class SharedAppState {
     }
 
     private func refreshMemories(from store: MemoryStore) async {
-        storedMemories = await store.allMemories()
-        storedTaskSummaries = await store.allTaskSummaries()
+        let memories = await store.allMemories()
+        let taskSummaries = await store.allTaskSummaries()
+        storedMemories = memories
+        storedTaskSummaries = taskSummaries
+        injectedMemoryStatusLookup = InjectedMemoryStatusLookup(memories: memories, taskSummaries: taskSummaries)
     }
 
     /// Flushes the shared memory store to disk on app termination. First persists any pending

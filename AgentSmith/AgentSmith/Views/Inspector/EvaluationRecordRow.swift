@@ -149,6 +149,10 @@ private struct EvaluationRecordCompactDetail: View {
                 .lineLimit(record.isToolScoping ? nil : 3)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            RetrievedMemoryContextList(
+                title: "Memories and prior tasks in the Security Agent's prompt",
+                context: record.retrievedContext
+            )
         }
     }
 }
@@ -169,6 +173,10 @@ private struct EvaluationRecordFullDetail: View {
                 TranscriptTextBox(title: "Tool parameters", text: record.toolParams, maxHeight: 160)
             }
             TranscriptTextBox(title: "Evaluation prompt (as stored)", text: record.prompt, maxHeight: 320)
+            RetrievedMemoryContextList(
+                title: "Memories and prior tasks in the Security Agent's prompt",
+                context: record.retrievedContext
+            )
             TranscriptTextBox(title: "Response", text: record.response, maxHeight: 220)
         }
         .padding(.top, 2)

@@ -308,6 +308,7 @@ struct TaskDetailWindow: View {
             onSavePDF: { isShowingPDFSheet = true },
             onDone: { dismiss() }
         )
+        .environment(\.injectedMemoryStatusLookup, viewModel.shared.injectedMemoryStatusLookup)
         // Order is load-bearing: content, then the change handlers that keep `task` fresh, then
         // the presentations. A `.sheet` ahead of an `.onChange` can stop the handler firing.
         .modifier(TaskDetailTaskSync(viewModel: viewModel, sync: syncTask))

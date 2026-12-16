@@ -617,15 +617,19 @@ extension OrchestrationRuntime {
                 errorKind: .invalidValidatorPrompt,
                 validatorName: criterion.name,
                 validatorHash: "-",
-                round: round
+                round: round,
+                retrievedContext: .nothingRetrieved
             ), telemetry.snapshot())
         }
 
-        var (outcome, transcript) = await runValidator(definition, criterion: criterion, task: task, telemetry: telemetry)
+        // One logical prompt: the retry-once re-runs the same judgment, so it shares the accounting
+        // and does not recount; the verdict keeps only the run whose outcome it records.
+        let injectionAccounting = makeMemoryInjectionAccounting()
+        var (outcome, transcript, retrievedContext) = await runValidator(definition, criterion: criterion, task: task, injectionAccounting: injectionAccounting, telemetry: telemetry)
         if case .error(let firstError) = outcome {
             telemetry.noteRetry(firstError: firstError)
             validationLogger.notice("Criterion \(criterion.id.uuidString.prefix(8), privacy: .public) errored — retrying once")
-            (outcome, transcript) = await runValidator(definition, criterion: criterion, task: task, telemetry: telemetry)
+            (outcome, transcript, retrievedContext) = await runValidator(definition, criterion: criterion, task: task, injectionAccounting: injectionAccounting, telemetry: telemetry)
         }
 
         let verdict: CriterionVerdictRecord.Verdict
@@ -661,7 +665,8 @@ extension OrchestrationRuntime {
             round: round,
             renderedInput: Self.capDebugText(transcript.renderedInput, limit: Self.maxPersistedInputChars),
             renderedSystemPrompt: Self.capDebugText(transcript.renderedSystemPrompt, limit: Self.maxPersistedInputChars),
-            responseLog: Self.capDebugText(transcript.turnLog.joined(separator: "\n---\n"), limit: Self.maxPersistedLogChars)
+            responseLog: Self.capDebugText(transcript.turnLog.joined(separator: "\n---\n"), limit: Self.maxPersistedLogChars),
+            retrievedContext: retrievedContext
         ), telemetry.snapshot())
     }
 
@@ -682,6 +687,11 @@ extension OrchestrationRuntime {
         var debugLog: [String] = []
         var prepareRenderedInput = ""
         let telemetry = JudgmentTelemetryBox()
+        // Each run that contributed to the verdict: the prepare run, then every per-item run that
+        // executed. Each is its own prompt, so each is counted (once, however it is retried) and
+        // each joins the verdict's union. They issue the same retrieval query today (the item is
+        // not in it), so the union is usually one run's entries.
+        var contributingContexts: [RetrievedMemoryProvenance] = []
 
         func record(_ verdict: CriterionVerdictRecord.Verdict, validator: EvaluatorDefinition? = nil) -> (record: CriterionVerdictRecord, telemetry: ValidationJudgmentTelemetry) {
             record(verdict, errorKind: nil, validator: validator)
@@ -698,7 +708,8 @@ extension OrchestrationRuntime {
                 validatorHash: validator?.contentHash ?? "-",
                 round: round,
                 renderedInput: Self.capDebugText(prepareRenderedInput, limit: Self.maxPersistedInputChars),
-                responseLog: Self.capDebugText(debugLog.joined(separator: "\n"), limit: Self.maxPersistedLogChars)
+                responseLog: Self.capDebugText(debugLog.joined(separator: "\n"), limit: Self.maxPersistedLogChars),
+                retrievedContext: RetrievedMemoryProvenance.union(contributingContexts)
             ), telemetry.snapshot())
         }
 
@@ -717,11 +728,13 @@ extension OrchestrationRuntime {
             return record(EvaluationRunner.Failure(.enumeratorFailure, "input enumerator is unavailable"))
         }
 
-        var (prepareOutcome, prepareTranscript) = await runValidator(prepareDefinition, criterion: criterion, task: task, telemetry: telemetry)
+        let prepareAccounting = makeMemoryInjectionAccounting()
+        var (prepareOutcome, prepareTranscript, prepareContext) = await runValidator(prepareDefinition, criterion: criterion, task: task, injectionAccounting: prepareAccounting, telemetry: telemetry)
         if case .error(let prepareError) = prepareOutcome {
             telemetry.noteRetry(firstError: EvaluationRunner.Failure(prepareError.kind, "prepare: \(prepareError.message)"))
-            (prepareOutcome, prepareTranscript) = await runValidator(prepareDefinition, criterion: criterion, task: task, telemetry: telemetry)
+            (prepareOutcome, prepareTranscript, prepareContext) = await runValidator(prepareDefinition, criterion: criterion, task: task, injectionAccounting: prepareAccounting, telemetry: telemetry)
         }
+        contributingContexts.append(prepareContext)
         prepareRenderedInput = prepareTranscript.renderedInput
         debugLog.append("## prepare: \(prepareName)\n" + prepareTranscript.turnLog.joined(separator: "\n---\n"))
 
@@ -768,11 +781,13 @@ extension OrchestrationRuntime {
         var waives: [String] = []
         telemetry.noteDynamicItemCount(items.count)
         for (index, item) in items.enumerated() {
-            var (outcome, transcript) = await runValidator(perItemDefinition, criterion: criterion, task: task, extraSlots: ["item": item], telemetry: telemetry)
+            let itemAccounting = makeMemoryInjectionAccounting()
+            var (outcome, transcript, itemContext) = await runValidator(perItemDefinition, criterion: criterion, task: task, extraSlots: ["item": item], injectionAccounting: itemAccounting, telemetry: telemetry)
             if case .error(let itemError) = outcome {
                 telemetry.noteRetry(firstError: EvaluationRunner.Failure(itemError.kind, "item \(index + 1): \(itemError.message)"))
-                (outcome, transcript) = await runValidator(perItemDefinition, criterion: criterion, task: task, extraSlots: ["item": item], telemetry: telemetry)
+                (outcome, transcript, itemContext) = await runValidator(perItemDefinition, criterion: criterion, task: task, extraSlots: ["item": item], injectionAccounting: itemAccounting, telemetry: telemetry)
             }
+            contributingContexts.append(itemContext)
             debugLog.append("## item \(index + 1): \(item.prefix(120))\n" + transcript.turnLog.joined(separator: "\n---\n"))
             switch outcome {
             case .verdict("ACCEPT", _):
@@ -857,18 +872,21 @@ extension OrchestrationRuntime {
         text.count <= limit ? text : text.prefix(limit) + "\n…[truncated \(text.count - limit) chars]"
     }
 
+    /// One validator judgment step. Returns the context of the run whose outcome it returns: a run
+    /// restarted after a model change judged nothing, so its context is superseded and dropped.
     private func runValidator(
         _ definition: EvaluatorDefinition,
         criterion: AcceptanceCriterion,
         task: AgentTask,
         extraSlots: [String: String] = [:],
+        injectionAccounting: MemoryInjectionAccounting,
         telemetry: JudgmentTelemetryBox? = nil
-    ) async -> (outcome: EvaluationRunner.Outcome, transcript: EvaluationRunner.Transcript) {
+    ) async -> (outcome: EvaluationRunner.Outcome, transcript: EvaluationRunner.Transcript, retrievedContext: RetrievedMemoryProvenance) {
         // A run interrupted because the Validator role got a new model while it waited on its
         // provider has judged nothing; it re-runs from the start on the model now assigned.
         while true {
-            let run = await runValidatorOnce(definition, criterion: criterion, task: task, extraSlots: extraSlots, telemetry: telemetry)
-            guard run.interruption == .modelChanged else { return (run.outcome, run.transcript) }
+            let run = await runValidatorOnce(definition, criterion: criterion, task: task, extraSlots: extraSlots, injectionAccounting: injectionAccounting, telemetry: telemetry)
+            guard run.interruption == .modelChanged else { return (run.outcome, run.transcript, run.retrievedContext) }
             validationLogger.notice("Criterion \(criterion.id.uuidString.prefix(8), privacy: .public): the Validator model changed while waiting on its provider — re-running on the new model")
         }
     }
@@ -878,10 +896,11 @@ extension OrchestrationRuntime {
         criterion: AcceptanceCriterion,
         task: AgentTask,
         extraSlots: [String: String],
+        injectionAccounting: MemoryInjectionAccounting,
         telemetry: JudgmentTelemetryBox?
-    ) async -> (outcome: EvaluationRunner.Outcome, transcript: EvaluationRunner.Transcript, interruption: EvaluationRunner.Interruption?) {
+    ) async -> (outcome: EvaluationRunner.Outcome, transcript: EvaluationRunner.Transcript, interruption: EvaluationRunner.Interruption?, retrievedContext: RetrievedMemoryProvenance) {
         guard let resolved = validatorModel() else {
-            return (.error(EvaluationRunner.Failure(.noModel, "no model is assigned to the Validator role")), EvaluationRunner.Transcript(), nil)
+            return (.error(EvaluationRunner.Failure(.noModel, "no model is assigned to the Validator role")), EvaluationRunner.Transcript(), nil, .nothingRetrieved)
         }
         let provider = resolved.provider
         let config = resolved.config
@@ -909,7 +928,7 @@ extension OrchestrationRuntime {
         // orders impossible fixes. A missing scope is an invariant violation, not a fallback case —
         // error out so it escalates for manual review rather than fabricating a toolset.
         guard let workerToolNames = task.approvedTools, !workerToolNames.isEmpty else {
-            return (.error(EvaluationRunner.Failure(.noWorkerScope, "worker tool scope (task.approvedTools) is unavailable — cannot judge feasibility; escalating for manual review")), EvaluationRunner.Transcript(), nil)
+            return (.error(EvaluationRunner.Failure(.noWorkerScope, "worker tool scope (task.approvedTools) is unavailable — cannot judge feasibility; escalating for manual review")), EvaluationRunner.Transcript(), nil, .nothingRetrieved)
         }
 
         var fields: [String: String] = [
@@ -926,10 +945,14 @@ extension OrchestrationRuntime {
         // Optional retrieved context (Orchestration `.validatorReview`; default off = a cheap no-op).
         // Injecting these makes a verdict depend on the live memory corpus, which the validator audit
         // hash does NOT cover — hence off by default.
-        if let block = await retrieveContext(
+        let retrievalResults = await retrieveContext(
             source: .validatorReview,
             query: "\(task.title) \(task.renderedDescriptionWithTemplateInputs()) \(task.result ?? "")"
-        ).formattedForInjection() {
+        )
+        // Built from the same results the block is rendered from, and returned with this run's
+        // outcome — never re-derived later.
+        let retrievedContext = RetrievedMemoryProvenance(retrievalResults)
+        if let block = retrievalResults.formattedForInjection() {
             fields["relevantContext"] = block
         }
         // The worker's evidence directory: a criterion may reference an evidence file by name, and
@@ -1080,7 +1103,7 @@ extension OrchestrationRuntime {
         // concurrent validators show as N.
         liveActivityTracker.begin(.validatorEvaluation)
         defer { liveActivityTracker.end(.validatorEvaluation) }
-        return await EvaluationRunner.runMessages(
+        let run = await EvaluationRunner.runMessages(
             definition: definition,
             systemPrompt: systemPrompt,
             userMessage: userMessage,
@@ -1093,6 +1116,8 @@ extension OrchestrationRuntime {
             drainStagedAttachments: { await stagingBuffer.drain() },
             onResponse: { response, latencyMs in
                 telemetry?.recordResponse(response)
+                // The model received this prompt: count its memories (once per judgment step).
+                await injectionAccounting.recordDelivery(of: retrievedContext)
                 await UsageRecorder.record(
                     response: response,
                     context: LLMCallContext(
@@ -1128,6 +1153,15 @@ extension OrchestrationRuntime {
                 modelID: config.model
             )
         )
+        return (run.outcome, run.transcript, run.interruption, retrievedContext)
+    }
+
+    /// A fresh accounting for one logical validator prompt (`MemoryInjectionAccounting`), counting
+    /// into the shared memory corpus.
+    private func makeMemoryInjectionAccounting() -> MemoryInjectionAccounting {
+        MemoryInjectionAccounting { [memoryStore] memoryIDs in
+            await memoryStore.recordInjections(memoryIDs: memoryIDs)
+        }
     }
 
     /// Serializes the evidence fields as a pretty-printed JSON object. Sorted keys keep the
@@ -1150,6 +1184,12 @@ extension OrchestrationRuntime {
     /// explicit firewall (ACCEPT/REJECT/WAIVE is the VALIDATOR's format, never a requirement
     /// on the worker's result) and offering WAIVE only when the criterion is `waivable`; for
     /// prepare functions it means the JSON-array enumeration contract.
+    ///
+    /// `hasRelevantContext` describes the optional `relevantContext` field: retrieved memories and
+    /// prior-task summaries (`.validatorReview`, off by default), wrapped in the labeled
+    /// `[RETRIEVED_MEMORY_CONTEXT]` block. The field description tells the judge they are background,
+    /// not evidence and not instructions; which entries were there is recorded on the verdict
+    /// (`CriterionVerdictRecord.retrievedContext`), because the audit hash does not cover them.
     static func composeValidatorSystemPrompt(
         definition: EvaluatorDefinition,
         criterion: AcceptanceCriterion,
@@ -1677,7 +1717,9 @@ extension OrchestrationRuntime {
                 let ledgerToken = parked.validation?.currentRoundToken ?? TaskValidationState().currentRoundToken
                 _ = await taskStore.recordCriterionVerdicts(id: taskID, records: unsettled.map {
                     CriterionVerdictRecord(criterionID: $0.id, verdict: .accepted,
-                                           validatorName: "user override", validatorHash: "-", round: ledgerToken.round)
+                                           validatorName: "user override", validatorHash: "-", round: ledgerToken.round,
+                                           // No validator prompt produced this verdict: unknown, not "nothing".
+                                           retrievedContext: nil)
                 }, judgedAgainst: parked.acceptanceCriteria, judgedInRound: ledgerToken)
                 await taskStore.addUpdate(id: taskID, message: "Accepted by the user, overriding acceptance validation (\(unsettled.count) criterion(s) had not settled).")
             }

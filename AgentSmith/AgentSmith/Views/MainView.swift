@@ -380,6 +380,7 @@ private struct MainViewChrome: ViewModifier {
             content
         }, inspector: {
             InspectorView(viewModel: viewModel)
+                .environment(\.injectedMemoryStatusLookup, viewModel.shared.injectedMemoryStatusLookup)
         })
         .toolbar {
             MainViewToolbar(

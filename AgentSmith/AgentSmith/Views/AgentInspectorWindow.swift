@@ -77,6 +77,7 @@ struct AgentInspectorWindow: View {
                 roleMessages: roleMessages,
                 expandedCallIDs: $expandedTurnIDs
             )
+            .environment(\.injectedMemoryStatusLookup, viewModel.shared.injectedMemoryStatusLookup)
         }
         .frame(minWidth: 600, idealWidth: 800, minHeight: 500, idealHeight: 700)
         .onAppear {

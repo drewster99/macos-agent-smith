@@ -122,6 +122,14 @@ enum AppColors {
     /// overstate what happened.
     static let securityAutoApproved = Color.secondary
 
+    // MARK: - Memories recorded on a verdict (current / changed / deleted since)
+
+    static let injectedMemoryCurrent = Color.secondary
+    static let injectedMemoryChanged = Color.orange
+    static let injectedMemoryDeleted = Color.red
+    /// The corpus has not loaded, so the entry's status is not known yet.
+    static let injectedMemoryStatusUnknown = Color.secondary
+
     // MARK: - Tool-row inline accents
 
     /// Filename portion of an inline tool path (`ToolPathText`).

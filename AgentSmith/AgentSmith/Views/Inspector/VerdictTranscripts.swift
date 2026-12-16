@@ -61,6 +61,10 @@ struct VerdictTranscripts<CopyControl: View>: View {
                 title: "Validator output, turn by turn (stored up to \(Self.logCap) characters; any cut is marked)",
                 text: record.responseLog, absence: "No validator output was stored for this verdict.",
                 copyControl: copyControl)
+            RetrievedMemoryContextList(
+                title: "Memories and prior tasks in the validator prompt",
+                context: record.retrievedContext
+            )
         }
     }
 }

@@ -213,6 +213,18 @@ public struct CriterionVerdictRecord: Codable, Sendable, Equatable, Identifiable
     /// previews, text turns verbatim including grammar-retry rounds. For dynamic
     /// criteria this is the prepare exchange followed by each item's exchange.
     public let responseLog: String?
+    /// The stored memories and prior tasks that were in the validator prompts this verdict came
+    /// from — the ordered, de-duplicated union over every run that CONTRIBUTED to it (a dynamic
+    /// criterion's prepare run and each per-item run; for a judgment retried after an error, only
+    /// the retry; a run restarted after a model change, only the restart). `.nothingRetrieved` when the
+    /// `.validatorReview` retrieval point retrieved nothing. Nil for records written before this
+    /// field existed and for records no validator produced (a user's acceptance): unknown, not
+    /// "nothing". The validator audit hash does not cover the memory corpus; this is what records it.
+    public let retrievedContext: RetrievedMemoryProvenance?
+    /// IDs of `retrievedContext`'s memories; empty when none were recorded.
+    public var retrievedMemoryIDs: [UUID] { retrievedContext?.memoryIDs ?? [] }
+    /// IDs of `retrievedContext`'s prior-task summaries; empty when none were recorded.
+    public var retrievedTaskSummaryIDs: [UUID] { retrievedContext?.taskSummaryIDs ?? [] }
     /// Why an `.error` verdict errored, declared by the code that produced it. Nil for every other
     /// verdict, for an error recorded before kinds were declared, and for a kind a newer build wrote
     /// that this one can't name — telemetry reads it, nothing in validation does.
@@ -247,6 +259,7 @@ public struct CriterionVerdictRecord: Codable, Sendable, Equatable, Identifiable
     private enum CodingKeys: String, CodingKey {
         case id, criterionID, verdict, validatorName, validatorHash, round, recordedAt
         case renderedInput, renderedSystemPrompt, responseLog
+        case retrievedContext
         case storedErrorKind = "errorKind"
     }
 
@@ -261,7 +274,8 @@ public struct CriterionVerdictRecord: Codable, Sendable, Equatable, Identifiable
         recordedAt: Date = Date(),
         renderedInput: String? = nil,
         renderedSystemPrompt: String? = nil,
-        responseLog: String? = nil
+        responseLog: String? = nil,
+        retrievedContext: RetrievedMemoryProvenance? = nil
     ) {
         self.id = id
         self.criterionID = criterionID
@@ -274,6 +288,7 @@ public struct CriterionVerdictRecord: Codable, Sendable, Equatable, Identifiable
         self.renderedInput = renderedInput
         self.renderedSystemPrompt = renderedSystemPrompt
         self.responseLog = responseLog
+        self.retrievedContext = retrievedContext
     }
 }
 

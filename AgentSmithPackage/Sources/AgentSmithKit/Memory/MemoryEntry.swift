@@ -47,6 +47,21 @@ public struct MemoryEntry: Codable, Identifiable, Sendable {
 
     /// Total number of times this memory's text has entered an agent's context. Same scoping as
     /// `lastInjectedAt`.
+    ///
+    /// Every site that counts (`MemoryStore.recordInjections`) — keep this list current:
+    /// - Smith's per-user-message auto-context block (`AgentActor`, after the block is committed).
+    /// - Smith's cold-start resume instruction, for the resuming task's attached memories
+    ///   (`OrchestrationRuntime`, every time it renders them).
+    /// - `search_memory` results that pass its relevance floor (`SearchMemoryTool`).
+    /// - The Security Agent's tool-call review prompt (`SecurityEvaluator.evaluate`).
+    /// - The Security Agent's tool-scoping prompt (`SecurityEvaluator.scopeTools`).
+    /// - Each validator judgment step's prompt — a static judgment, a dynamic criterion's prepare
+    ///   run, each per-item run (`TaskValidationCoordinator`, `.validatorReview`).
+    ///
+    /// The three one-shot evaluation sites count once per logical prompt, on its FIRST successful
+    /// provider response (`MemoryInjectionAccounting`): retries, evidence rounds, parse retries and
+    /// model-change restarts do not recount. A request whose response is lost is not counted — a
+    /// known undercount, since nothing proves the model received it.
     public var injectionCount: Int
 
     /// Set the most recent time the memory's content or tags were edited. `nil` if the

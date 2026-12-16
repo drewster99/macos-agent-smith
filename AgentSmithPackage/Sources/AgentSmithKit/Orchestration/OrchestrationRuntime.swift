@@ -5532,10 +5532,15 @@ public actor OrchestrationRuntime {
             reviewsToolCalls: { [weak self] role in
                 await self?.orchestrationSettings.reviewsToolCalls(by: role) ?? true
             },
-            retrieveContext: { [weak self] source, query in
-                await self?.retrieveContext(source: source, query: query)
-                    ?? SemanticSearchResults(memories: [], taskSummaries: [])
-            },
+            memoryAccess: EvaluationMemoryAccess(
+                retrieve: { [weak self] source, query in
+                    await self?.retrieveContext(source: source, query: query)
+                        ?? SemanticSearchResults(memories: [], taskSummaries: [])
+                },
+                recordInjections: { [memoryStore] memoryIDs in
+                    await memoryStore.recordInjections(memoryIDs: memoryIDs)
+                }
+            ),
             providerWaitBoard: providerWaitBoard
         )
         liveSecurityEvaluators.removeAll { $0.evaluator == nil }
@@ -5758,7 +5763,7 @@ public actor OrchestrationRuntime {
         // Interrupted while still getting ready: don't begin a call that would be thrown away.
         guard !start.interruptedByStop else {
             interruptibleStart?.phase = .afterScoping
-            return ToolScopingResult(approvedNames: [], rawResponse: ToolScopingResult.cancelledSentinel, succeeded: false)
+            return ToolScopingResult(approvedNames: [], rawResponse: ToolScopingResult.cancelledSentinel, succeeded: false, retrievedContext: .nothingRetrieved)
         }
         let call = Task { await scope() }
         interruptibleStart?.phase = .scoping(call)
@@ -5998,11 +6003,15 @@ public actor OrchestrationRuntime {
                 // about backend health — don't open the breaker — and the user asked
                 // for it, so a scary "security agent failed" error would be misleading;
                 // post a neutral line instead.
+                // Both rows carry the pass's retrieved context: a failed or cancelled pass may still
+                // have built (and sent) a prompt with memories in it.
                 guard scoping.rawResponse != ToolScopingResult.cancelledSentinel else {
+                    var cancelledMetadata: [String: AnyCodable] = ["messageKind": .kind(.preparing)]
+                    ChannelMessage.stampingRetrievedMemoryContext(scoping.retrievedContext, into: &cancelledMetadata)
                     await channel.post(ChannelMessage(
                         sender: .system,
                         content: "Task \"\(task.title)\" start cancelled.",
-                        metadata: ["messageKind": .kind(.preparing)]
+                        metadata: cancelledMetadata
                     ))
                     return nil
                 }
@@ -6010,10 +6019,12 @@ public actor OrchestrationRuntime {
                 // a worker; surface to the user.
                 scopingFailureStreak += 1
                 lastScopingFailureAt = Date()
+                var failureMetadata: [String: AnyCodable] = ["messageKind": .kind(.taskLifecycle), "severity": .severity(.error)]
+                ChannelMessage.stampingRetrievedMemoryContext(scoping.retrievedContext, into: &failureMetadata)
                 await channel.post(ChannelMessage(
                     sender: .system,
                     content: "Could not start task \"\(task.title)\": the security agent failed to evaluate which tools are safe to use. Check Security Agent's model configuration.",
-                    metadata: ["messageKind": .kind(.taskLifecycle), "severity": .severity(.error)]
+                    metadata: failureMetadata
                 ))
                 return nil
             }

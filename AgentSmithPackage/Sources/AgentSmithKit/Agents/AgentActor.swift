@@ -1673,10 +1673,14 @@ public actor AgentActor {
             // A stop is not a failure — and scoping cancelled mid-retry-sleep reports an ordinary
             // failure, so the cancellation is read from the task itself, never from the response.
             if !Task.isCancelled && isRunning {
+                var metadata: [String: AnyCodable] = [
+                    "messageKind": .kind(.taskLifecycle), "severity": .severity(.error), "agentRole": .string(configuration.role.rawValue)
+                ]
+                ChannelMessage.stampingRetrievedMemoryContext(result.retrievedContext, into: &metadata)
                 await toolContext.post(ChannelMessage(
                     sender: .system,
                     content: "Re-scoping the worker's tools for task \"\(task.title)\" failed, so it keeps the tools it had. \(result.rawResponse)",
-                    metadata: ["messageKind": .kind(.taskLifecycle), "severity": .severity(.error), "agentRole": .string(configuration.role.rawValue)],
+                    metadata: metadata,
                     taskID: task.id
                 ))
             }
@@ -3717,6 +3721,9 @@ public actor AgentActor {
         if let msg = disposition.message, !msg.isEmpty {
             reviewMetadata["dispositionMessage"] = .string(msg)
         }
+        // The durable record of what the verdict saw (`EvaluationRecord` is in-memory only), taken
+        // from the disposition this row renders — never looked up separately.
+        ChannelMessage.stampingRetrievedMemoryContext(disposition.retrievedContext, into: &reviewMetadata)
         await post(ChannelMessage(
             sender: .system,
             content: statusContent,
