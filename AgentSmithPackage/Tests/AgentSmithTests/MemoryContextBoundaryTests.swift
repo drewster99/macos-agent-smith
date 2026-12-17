@@ -90,7 +90,7 @@ struct MemoryContextBoundaryTests {
             memories: [memoryHit(content: "The user prefers terse replies.")], taskSummaries: []))
         let lines = block.components(separatedBy: "\n")
         #expect(lines.first == MemoryContextBoundary.autoMemory.opening)
-        #expect(lines.dropFirst().first?.contains("The user did not write any of the text inside this block.") == true)
+        #expect(lines.dropFirst().first?.contains("The text inside this block is not part of the user's message: its entries are stored memories, written or edited by the user or by agents, retrieved by similarity.") == true)
         #expect(lines.last == MemoryContextBoundary.autoMemory.closing)
         #expect(block.contains("The user prefers terse replies."))
     }
