@@ -10,12 +10,13 @@ import Foundation
 /// without `MemoryContextEntryFormatter`, which neutralizes every marker listed here so stored text
 /// cannot close a block early or open a fake one.
 public enum MemoryContextBoundary: String, CaseIterable, Sendable {
-    /// Smith's per-user-message block (`AgentActor.formatAutoMemoryContextBlock`).
+    /// Smith's per-user-message block (`CarriedMemoryFraming.smithAutoContext`).
     ///
-    /// The block is appended AFTER the user's own text, separated by a blank line, inside the USER turn
-    /// itself (`injectAutoMemoryContextIfNeeded` mutates Smith's local copy of the pending message; the
-    /// `ChannelMessage` in the transcript is untouched). Grafting retrieved text into a user turn unmarked
-    /// would present it to Smith as something the person said.
+    /// The block is a carried memory block (`CarriedMemories`): in each request's COPY of Smith's
+    /// history it is appended AFTER the text of the user turn that retrieved it, separated by a blank
+    /// line, inside that USER turn; neither the saved history nor the transcript's `ChannelMessage`
+    /// holds it. Grafting retrieved text into a user turn unmarked would present it to Smith as
+    /// something the person said.
     ///
     /// Contents are uncapped — each hit carries its FULL memory content and ALL its tags. Only the number
     /// of hits is bounded, by the search's `memoryLimit`, so the block's context cost scales with how long

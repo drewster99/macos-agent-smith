@@ -281,6 +281,15 @@ Tests:
 
 ## Phase 6 — Memory hits for workers on tool calls and results
 
+Status: PART A IMPLEMENTED 2026-12-16 — the carried-memories mechanism (`Agents/CarriedMemories.swift`,
+`AgentActor.carryMemoryHits` / `prepareRequest` at the request seam / `requestDelivered` send-time hook) and
+Smith's auto-context on it (`carryAutoMemoryContextIfNeeded`, after drains, debounce and prune). Endpoint
+handling for preserved thinking is `PreservedThinkingReplay`, threaded from the app per role. A "turn" counts
+a request that got a response (failed attempts do not age entries). Smith's framing note still says "The user
+did not write any of the text inside this block": `MemoryContextBoundaryTests.smithBlockFraming` pins it, so
+the reword waits for permission to update that test. Part B (worker retrieval, briefing seeding, exempt list,
+`search_memory` availability, Brown prompt) is next. Tests: `CarriedMemoriesTests`, `CarriedMemoryAgentTests`.
+
 User decision 2026-12-11: workers (every Brown, coordinators and children alike) receive memory hits tied to
 their tool calls; they currently receive none automatically, while the Security Agent receives memories for
 the same calls.

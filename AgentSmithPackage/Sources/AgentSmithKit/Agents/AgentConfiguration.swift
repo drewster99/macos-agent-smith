@@ -41,6 +41,11 @@ struct AgentConfiguration: Sendable {
     /// whereas a NON-injected PDF degrades gracefully (the agent `file_read`s its extracted text).
     /// So inject a PDF as a document block only when the model is KNOWN to support it.
     private(set) var supportsDocuments: Bool
+    /// Whether this agent's endpoint drops a replayed Anthropic thinking block that a carried-memory
+    /// edit invalidated, or the request must omit it (`PreservedThinkingReplay`). Derived from the
+    /// provider's endpoint where the provider is built. Defaults to omitting, which every endpoint
+    /// accepts (the model only loses that turn's reasoning).
+    private(set) var preservedThinkingReplay: PreservedThinkingReplay
 
     public init(
         role: AgentRole,
@@ -55,7 +60,8 @@ struct AgentConfiguration: Sendable {
         messageAcceptFilter: (@Sendable (ChannelMessage) -> Bool)? = nil,
         maxToolCallsPerIteration: Int = 100,
         supportsVision: Bool = true,
-        supportsDocuments: Bool = false
+        supportsDocuments: Bool = false,
+        preservedThinkingReplay: PreservedThinkingReplay = .requestMustOmitInvalidatedBlocks
     ) {
         self.role = role
         self.llmConfig = llmConfig
@@ -70,6 +76,7 @@ struct AgentConfiguration: Sendable {
         self.maxToolCallsPerIteration = maxToolCallsPerIteration
         self.supportsVision = supportsVision
         self.supportsDocuments = supportsDocuments
+        self.preservedThinkingReplay = preservedThinkingReplay
     }
 
     /// Re-points this configuration at a new build for its role — a retune of the same model or a
@@ -83,14 +90,19 @@ struct AgentConfiguration: Sendable {
     /// `supportsVision` / `supportsDocuments` are optional and preserve the current value when nil,
     /// because a caller that did not resolve a capability has said nothing about it — which is not
     /// the same as saying "false", and the two defaults are deliberately asymmetric (see above).
+    ///
+    /// `preservedThinkingReplay` belongs to the provider build like the API type, so it is replaced
+    /// with the change; its default is the handling every endpoint accepts.
     mutating func applyModelChange(
         llmConfig: ModelConfiguration,
         providerAPIType: ProviderAPIType,
         supportsVision: Bool?,
-        supportsDocuments: Bool?
+        supportsDocuments: Bool?,
+        preservedThinkingReplay: PreservedThinkingReplay = .requestMustOmitInvalidatedBlocks
     ) {
         self.llmConfig = llmConfig
         self.providerAPIType = providerAPIType
+        self.preservedThinkingReplay = preservedThinkingReplay
         if let supportsVision { self.supportsVision = supportsVision }
         if let supportsDocuments { self.supportsDocuments = supportsDocuments }
     }

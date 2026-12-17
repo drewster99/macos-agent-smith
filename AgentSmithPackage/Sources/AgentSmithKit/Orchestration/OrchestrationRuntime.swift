@@ -150,6 +150,10 @@ public actor OrchestrationRuntime {
     var supportsVisionByRole: [AgentRole: Bool]
     /// Whether each role's model can process documents (PDFs) natively (`ModelCapabilities.pdfInput`).
     var supportsDocumentsByRole: [AgentRole: Bool]
+    /// How each role's endpoint treats invalidated preserved thinking (`PreservedThinkingReplay`),
+    /// derived from the provider's endpoint by the caller that builds the provider. A role without an
+    /// entry gets `.requestMustOmitInvalidatedBlocks`, which every endpoint accepts.
+    var preservedThinkingReplayByRole: [AgentRole: PreservedThinkingReplay]
     private var agentTuning: [AgentRole: AgentTuningConfig]
     /// Whether Smith should automatically run the next pending task after completing one.
     /// Synced from `orchestrationSettings.autoRunNextTask` (the app's resolved app-wide + per-session
@@ -3312,6 +3316,7 @@ public actor OrchestrationRuntime {
         providerAPITypes: [AgentRole: ProviderAPIType] = [:],
         supportsVisionByRole: [AgentRole: Bool] = [:],
         supportsDocumentsByRole: [AgentRole: Bool] = [:],
+        preservedThinkingReplayByRole: [AgentRole: PreservedThinkingReplay] = [:],
         agentTuning: [AgentRole: AgentTuningConfig] = [:],
         semanticSearchEngine: SemanticSearchEngine,
         usageStore: UsageStore,
@@ -3333,6 +3338,7 @@ public actor OrchestrationRuntime {
         self.providerAPITypes = providerAPITypes
         self.supportsVisionByRole = supportsVisionByRole
         self.supportsDocumentsByRole = supportsDocumentsByRole
+        self.preservedThinkingReplayByRole = preservedThinkingReplayByRole
         self.agentTuning = agentTuning
         self.autoAdvanceEnabled = autoAdvanceEnabled
         self.autoRunInterruptedTasks = autoRunInterruptedTasks
@@ -3457,7 +3463,8 @@ public actor OrchestrationRuntime {
         configurations: [AgentRole: ModelConfiguration],
         apiTypes: [AgentRole: ProviderAPIType],
         supportsVisionByRole: [AgentRole: Bool] = [:],
-        supportsDocumentsByRole: [AgentRole: Bool] = [:]
+        supportsDocumentsByRole: [AgentRole: Bool] = [:],
+        preservedThinkingReplayByRole: [AgentRole: PreservedThinkingReplay] = [:]
     ) async {
         // A provider is accepted only with the API type it was built for. The caller derives both
         // from the same `ModelProvider`, so one without the other is a bug — and guessing the type
@@ -3526,6 +3533,7 @@ public actor OrchestrationRuntime {
         for (role, apiType) in apiTypes where accepts(role) { providerAPITypes[role] = apiType }
         for (role, vision) in supportsVisionByRole where accepts(role) { self.supportsVisionByRole[role] = vision }
         for (role, docs) in supportsDocumentsByRole where accepts(role) { self.supportsDocumentsByRole[role] = docs }
+        for (role, replay) in preservedThinkingReplayByRole where accepts(role) { self.preservedThinkingReplayByRole[role] = replay }
         modelChangeGeneration &+= 1
         // New configuration is grounds to retry: close a breaker opened by
         // missing-provider spawn failures (or by scoping failures against a backend the
@@ -3599,6 +3607,12 @@ public actor OrchestrationRuntime {
         await agent.scheduleModelChange(change)
     }
 
+    /// How `role`'s endpoint treats invalidated preserved thinking. A role the caller gave no entry for
+    /// omits invalidated blocks: valid on every endpoint, at the cost of that reasoning.
+    private func preservedThinkingReplay(for role: AgentRole) -> PreservedThinkingReplay {
+        preservedThinkingReplayByRole[role] ?? .requestMustOmitInvalidatedBlocks
+    }
+
     /// The model change that brings a live agent of `role` to the runtime's current merged state.
     /// Nil only if the role has no complete build — impossible for a role `setProviders` just
     /// pushed, since a provider is merged only together with its configuration and API type.
@@ -3615,7 +3629,8 @@ public actor OrchestrationRuntime {
             providerAPIType: apiType,
             supportsVision: supportsVisionByRole[role],
             supportsDocuments: supportsDocumentsByRole[role],
-            generation: modelChangeGeneration
+            generation: modelChangeGeneration,
+            preservedThinkingReplay: preservedThinkingReplay(for: role)
         )
     }
 
@@ -4441,7 +4456,8 @@ public actor OrchestrationRuntime {
                 messageAcceptFilter: Self.smithAcceptsMessage,
                 maxToolCallsPerIteration: agentTuning[.smith]?.maxToolCalls ?? 100,
                 supportsVision: supportsVisionByRole[.smith] ?? true,
-                supportsDocuments: supportsDocumentsByRole[.smith] ?? false
+                supportsDocuments: supportsDocumentsByRole[.smith] ?? false,
+                preservedThinkingReplay: preservedThinkingReplay(for: .smith)
             ),
             provider: provider,
             tools: SmithBehavior.tools(),
@@ -6147,7 +6163,8 @@ public actor OrchestrationRuntime {
                 messageAcceptFilter: brownMessageFilter,
                 maxToolCallsPerIteration: agentTuning[.brown]?.maxToolCalls ?? 100,
                 supportsVision: supportsVisionByRole[.brown] ?? true,
-                supportsDocuments: supportsDocumentsByRole[.brown] ?? false
+                supportsDocuments: supportsDocumentsByRole[.brown] ?? false,
+                preservedThinkingReplay: preservedThinkingReplay(for: .brown)
             ),
             provider: brownProvider,
             tools: builtIns,

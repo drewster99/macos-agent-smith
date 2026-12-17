@@ -49,7 +49,9 @@ public struct MemoryEntry: Codable, Identifiable, Sendable {
     /// `lastInjectedAt`.
     ///
     /// Every site that counts (`MemoryStore.recordInjections`) — keep this list current:
-    /// - Smith's per-user-message auto-context block (`AgentActor`, after the block is committed).
+    /// - Carried memory blocks (`CarriedMemories`, today Smith's per-user-message auto-context): once
+    ///   per anchoring — on the first request carrying the entry that gets a response, again only after
+    ///   a new hit moves it, never for a request that merely carries it again.
     /// - Smith's cold-start resume instruction, for the resuming task's attached memories
     ///   (`OrchestrationRuntime`, every time it renders them).
     /// - `search_memory` results that pass its relevance floor (`SearchMemoryTool`).

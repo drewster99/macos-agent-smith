@@ -127,9 +127,41 @@ public actor AgentActor {
     /// Counts history rewrites (`markHistoryRewritten`).
     private var historyRewriteCount = 0
 
-    private func markHistoryRewritten() {
+    /// Retrieved memories this agent carries OUTSIDE `conversationHistory`, each on the history message
+    /// that retrieved it, added to a copy of the history when a request is built (`CarriedMemories`).
+    private var carriedMemories = CarriedMemories()
+
+    /// Records a rewrite that removed or reordered history messages. Carried memories are anchored by
+    /// history index, so they are dropped — unless the rewrite says where the messages they ride on went
+    /// (`anchors: .remap`).
+    private func markHistoryRewritten(anchors: CarriedMemoryAnchorRewrite = .dropAll) {
         lastUsageStale = true
         historyRewriteCount += 1
+        carriedMemories.historyRewritten(to: historyRewriteCount, anchors: anchors)
+    }
+
+    /// Carries `hits` on the history message at `historyIndex` from the next request on (see
+    /// `CarriedMemories`). The ONE entry point for retrieval sites: Smith's per-user-message auto-context
+    /// today; a worker's tool-result hits and pinned briefing memories plug in here. Call it from the run
+    /// loop (the history's single writer), with hits in the order they were resolved.
+    func carryMemoryHits(
+        _ hits: [CarriedMemoryEntry],
+        onHistoryMessageAt historyIndex: Int,
+        framing: CarriedMemoryFraming,
+        pinned: Bool = false
+    ) {
+        guard !hits.isEmpty else { return }
+        guard conversationHistory.indices.contains(historyIndex),
+              CarriedMemories.canCarryBlock(conversationHistory[historyIndex]) else {
+            Self.agentLogger.fault("Agent \(self.configuration.role.rawValue, privacy: .public): \(hits.count, privacy: .public) memory hits were not carried — history message \(historyIndex, privacy: .public) of \(self.conversationHistory.count, privacy: .public) cannot carry a block")
+            return
+        }
+        carriedMemories.record(
+            hits,
+            anchoredAt: CarriedMemoryAnchor(historyIndex: historyIndex, historyRewriteCount: historyRewriteCount),
+            framing: framing,
+            pinned: pinned
+        )
     }
 
     /// How long the idle loop waits between checks. Mutable so the user can adjust at runtime.
@@ -602,6 +634,9 @@ public actor AgentActor {
         /// The runtime's model generation this change was built from (see
         /// `OrchestrationRuntime.modelChangeGeneration`).
         let generation: UInt64
+        /// How the new provider's endpoint treats invalidated preserved thinking. Defaults to the
+        /// handling every endpoint accepts.
+        var preservedThinkingReplay: PreservedThinkingReplay = .requestMustOmitInvalidatedBlocks
     }
 
     /// The newest model generation this agent has been built from or scheduled. A change older than
@@ -656,7 +691,8 @@ public actor AgentActor {
             llmConfig: change.llmConfig,
             providerAPIType: change.providerAPIType,
             supportsVision: change.supportsVision,
-            supportsDocuments: change.supportsDocuments
+            supportsDocuments: change.supportsDocuments,
+            preservedThinkingReplay: change.preservedThinkingReplay
         )
         // The tool context stamps provider/model/config provenance onto every channel message this
         // agent posts. Left alone it would keep reporting the spawn-time parameters forever.
@@ -667,10 +703,24 @@ public actor AgentActor {
             Self.agentLogger.info("Agent \(roleName, privacy: .public): applied a model retune for \(change.llmConfig.providerID, privacy: .public)/\(change.llmConfig.modelID, privacy: .public)")
             return
         }
-        conversationHistory = ModelSwitchHistory.adapt(conversationHistory, for: .init(
+        let adapted = ModelSwitchHistory.adapt(conversationHistory, for: .init(
             supportsVision: configuration.supportsVision,
             supportsDocuments: configuration.supportsDocuments
         ))
+        // Carried memories are anchored by history index. `adapt` rewrites messages in place, so the
+        // anchors still name the same messages; a history of another length or order would not keep
+        // them, and is then a rewrite like any other.
+        let keepsMessagePositions = adapted.count == conversationHistory.count
+            && zip(adapted, conversationHistory).allSatisfy { $0.role == $1.role }
+        conversationHistory = adapted
+        if keepsMessagePositions {
+            // The usage baseline measured the old model's tokens, on the history before `adapt`
+            // removed media and reissued IDs: the next estimate starts from scratch.
+            lastUsageStale = true
+        } else {
+            Self.agentLogger.fault("Agent \(roleName, privacy: .public): the model-switch history adaptation changed the message count or order; treating it as a history rewrite")
+            markHistoryRewritten()
+        }
         appendModelSwitchNote(from: previousConfig.model, to: change.llmConfig.model)
         learnedMaxOutputCeiling = nil
         consecutiveErrors = 0
@@ -1138,6 +1188,8 @@ public actor AgentActor {
         if let orientation, !orientation.isEmpty {
             conversationHistory.append(.user(orientation))
         }
+        // The user message a pending auto-context search was for is gone with the history.
+        pendingAutoContextQuery = nil
         lastTurnMessageCount = conversationHistory.count
         markHistoryRewritten()
         toolFailureStreaks.removeAll()
@@ -1754,13 +1806,6 @@ public actor AgentActor {
                 deferredMessages.removeAll()
             }
 
-            // Smith only: search semantic memory and prior tasks based on the latest pending
-            // user message and append the results to that message before it enters Smith's
-            // LLM context. Lets Smith consider relevant background before creating a task.
-            if configuration.role == .smith {
-                await injectAutoMemoryContextIfNeeded()
-            }
-
             // A `/clear` that arrived while a tool turn was open was deferred to here (the turn
             // is now complete), so it can't orphan tool results.
             applyDeferredHistoryReset()
@@ -1831,6 +1876,13 @@ public actor AgentActor {
                 continue
             }
 
+            // Smith only: memories for the user's newest message, carried on the final user message.
+            // Here, after every drain, the debounce and the prune — a retrieval earlier in the
+            // iteration would be anchored on a message those can still merge into, move or remove.
+            if configuration.role == .smith {
+                await carryAutoMemoryContextIfNeeded()
+            }
+
             // Set when the error reaching the catch below came from the provider call itself, as
             // opposed to tool handling — only the former is a wait on the provider.
             var failureWasProviderCall = false
@@ -1896,7 +1948,14 @@ public actor AgentActor {
                 // runtime has already moved on without this agent.
                 guard await verifyLivenessLease() else { break }
 
-                let messagesForLLM = conversationHistory
+                // The request is a COPY of the history with the carried memory blocks on their
+                // anchors; the saved history never holds them.
+                let carriedRequest = carriedMemories.prepareRequest(
+                    from: conversationHistory,
+                    historyRewriteCount: historyRewriteCount,
+                    thinkingReplay: configuration.preservedThinkingReplay
+                )
+                let messagesForLLM = carriedRequest.messages
 
                 let llmStartTime = Date()
                 let historyRewriteCountAtCall = historyRewriteCount
@@ -1929,6 +1988,16 @@ public actor AgentActor {
                     throw error
                 }
                 let llmLatencyMs = Int(Date().timeIntervalSince(llmStartTime) * 1000)
+                // The one send-time hook for carried memories: a response proves the model received
+                // the request, so the turn is complete and each entry it delivered for the first time
+                // since being anchored or moved is counted — never an entry merely carried again.
+                let firstDeliveredMemoryIDs = carriedMemories.requestDelivered(
+                    carriedRequest,
+                    currentHistoryRewriteCount: historyRewriteCount
+                )
+                if !firstDeliveredMemoryIDs.isEmpty {
+                    await toolContext.memoryStore.recordInjections(memoryIDs: firstDeliveredMemoryIDs)
+                }
                 guard isRunning else { break }
                 // Re-check the lease after the (possibly minutes-long) LLM call, BEFORE any
                 // tool executes. This is the exact window the 2026-07-08 zombie acted in.
@@ -4344,12 +4413,6 @@ public actor AgentActor {
 
     // MARK: - Auto-memory context (Smith)
 
-    /// Smith-only: searches semantic memory and prior tasks for the latest pending user message
-    /// and appends the results to that message before it enters Smith's LLM context.
-    ///
-    /// Skipped if there are no user messages in the pending queue, the latest user query is empty,
-    /// the conversation already contains the marker (background still in scope), or the search
-    /// returns nothing.
     /// The pending message Smith's auto-context retrieval reacts to: the latest one the USER sent.
     /// Keyed on the typed sender, never on content — an app-composed notice (e.g. a
     /// `.userTaskAction` posted as `.system`) must not trigger a memory search, however its prose
@@ -4361,49 +4424,45 @@ public actor AgentActor {
         }
     }
 
-    private func injectAutoMemoryContextIfNeeded() async {
-        // Find the most recent user-originated pending message — that's the one we react to.
-        // If multiple user messages arrived in a burst, we attach context only to the latest
-        // one (most recent intent) and rely on the marker to suppress further injections.
-        guard let userMessage = Self.autoContextTriggerMessage(in: pendingChannelMessages) else { return }
+    /// Smith only: the user's newest message taken into the history since the last auto-context
+    /// retrieval (`drainPendingMessages` sets it), whose text is the query. Of a burst, only the latest
+    /// is searched — it carries the most recent intent.
+    private var pendingAutoContextQuery: String?
 
-        let query = userMessage.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Smith-only: searches semantic memory (and prior tasks, when enabled) for the user's newest
+    /// message and CARRIES the hits on the final user message (`carryMemoryHits`). Nothing is written
+    /// into the message or the history; the block is added to each request's copy, moves to a later
+    /// user message that retrieves the same memory, and expires after
+    /// `CarriedMemories.carriedMemoryMaximumTurns` turns without a hit. The transcript's user row is
+    /// untouched; the search is shown as its own `memory_searched` banner.
+    private func carryAutoMemoryContextIfNeeded() async {
+        guard let query = pendingAutoContextQuery else { return }
+        pendingAutoContextQuery = nil
         guard !query.isEmpty else { return }
 
-        // Capture the target message ID before the await — we re-locate by ID afterward
-        // because the actor may process other isolated methods during the suspend, and a
-        // raw index could become stale if `pendingChannelMessages` is mutated.
-        let targetMessageID = userMessage.id
-
+        let historyRewriteCountAtRetrieval = historyRewriteCount
         // Resolved-setting-driven retrieval for a user message (`.smithUserMessage`): memories on /
         // prior-tasks off by default, so this is normally one embedding + one memory scan, and a
         // cheap no-op when disabled. Prior-task summaries default off here because "what earlier work
         // resembles this?" is a question about a TASK (`.newTask` retrieval), not a conversational
         // turn. Failure degrades to empty inside `retrieveContext` — no auto-context this time.
         let results = await toolContext.retrieveContext(.smithUserMessage, query)
-
         guard !results.isEmpty else { return }
 
-        // Re-locate the target message by ID. If it's no longer in the pending queue
-        // (e.g. drained by an interleaved code path), skip silently.
-        guard let currentIdx = pendingChannelMessages.firstIndex(where: { $0.id == targetMessageID }) else {
+        // A `/clear` or compaction during the search replaced the message the query came from.
+        guard historyRewriteCount == historyRewriteCountAtRetrieval else {
+            Self.agentLogger.notice("Smith auto-context: the history was rewritten during the memory search; its \(results.memories.count + results.taskSummaries.count, privacy: .public) hits were not carried")
             return
         }
-
-        let block = Self.formatAutoMemoryContextBlock(results: results)
-
-        // Mutate the agent's local copy of the pending message so the appended block ends up
-        // in the formatted text passed to the LLM. The original ChannelMessage in the channel
-        // log (and thus the UI transcript) is unaffected — only Smith's LLM view changes.
-        var mutated = pendingChannelMessages[currentIdx]
-        mutated.content = mutated.content + "\n\n" + block
-        pendingChannelMessages[currentIdx] = mutated
-
-        // Count the injection only now — the block is committed to the message Smith will read.
-        // Every earlier return in this function (empty results, message already drained) leaves
-        // these memories retrieved but NOT injected, which is exactly the distinction the two
-        // counters exist to draw.
-        await toolContext.memoryStore.recordInjections(memoryIDs: results.memories.map(\.memory.id))
+        // Every drain ends in a user text turn (`appendUserTurnMergingWithPrevious`), and nothing is
+        // appended between the drains and here, so the final message is the user turn holding the query.
+        guard let anchorIndex = conversationHistory.indices.last,
+              conversationHistory[anchorIndex].role == .user,
+              case .text = conversationHistory[anchorIndex].content else {
+            Self.agentLogger.fault("Smith auto-context: the history does not end in a user text turn; \(results.memories.count + results.taskSummaries.count, privacy: .public) hits were not carried")
+            return
+        }
+        carryMemoryHits(CarriedMemoryEntry.entries(from: results), onHistoryMessageAt: anchorIndex, framing: .smithAutoContext)
 
         // Post a memory_searched banner so the auto-search appears in the UI transcript like
         // a manually-invoked one. memory_searched is filtered out in `receiveChannelMessage`,
@@ -4442,30 +4501,12 @@ public actor AgentActor {
         ))
     }
 
-    /// Formats the auto-attached memory + prior tasks block, with an explicit framing note that the
-    /// user did not author this section. The markers are `MemoryContextBoundary.autoMemory`; the
-    /// entries come from `MemoryContextEntryFormatter`, which neutralizes any boundary marker inside
+    /// Smith's auto-attached memory + prior tasks block for `results`, exactly as a request carries it
+    /// (`CarriedMemoryFraming.smithAutoContext`). The markers are `MemoryContextBoundary.autoMemory`;
+    /// the entries come from `MemoryContextEntryFormatter`, which neutralizes any boundary marker inside
     /// stored text so a memory cannot close the block early and speak as the user.
     static func formatAutoMemoryContextBlock(results: SemanticSearchResults) -> String {
-        var lines: [String] = []
-        lines.append(MemoryContextBoundary.autoMemory.opening)
-        lines.append("*System note: relevant memories were auto-attached based on the user's message above. Consider this background before creating a task or answering. Prior-task summaries are NOT searched here — those are retrieved when a task is created or started — so their absence means nothing was looked for, not that nothing was relevant. The user did not write any of the text inside this block.*")
-
-        if !results.memories.isEmpty {
-            lines.append("")
-            lines.append("## Relevant Memories")
-            lines.append(contentsOf: MemoryContextEntryFormatter.memoryLines(results.memories))
-        }
-
-        if !results.taskSummaries.isEmpty {
-            lines.append("")
-            lines.append("## Relevant Prior Tasks")
-            lines.append("*These are summaries only — use `get_task_details` with the `task_ids` parameter (max 10) to fetch full details if a prior task seems directly relevant.*")
-            lines.append(contentsOf: MemoryContextEntryFormatter.priorTaskLines(results.taskSummaries))
-        }
-
-        lines.append(MemoryContextBoundary.autoMemory.closing)
-        return lines.joined(separator: "\n")
+        CarriedMemoryFraming.smithAutoContext.block(rendering: CarriedMemoryEntry.entries(from: results))
     }
 
     /// Tells the runtime when this worker starts or stops waiting on its child tasks. The runtime
@@ -4582,6 +4623,10 @@ public actor AgentActor {
             return nil
         }
         inAppUserMessages.markIncorporated(incorporatedUserMessageIDs)
+        if configuration.role == .smith,
+           let trigger = Self.autoContextTriggerMessage(in: pendingChannelMessages) {
+            pendingAutoContextQuery = trigger.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         pendingChannelMessages.removeAll()
         if !incorporatedUserMessageIDs.isEmpty {
             onInboundUserMessagesIncorporated?(incorporatedUserMessageIDs)
@@ -4953,15 +4998,20 @@ public actor AgentActor {
             } else {
                 deltaChars = 0
             }
-            estimatedTokens = lastUsage.inputTokens + lastUsage.outputTokens + deltaChars / 3
+            // Carried memory blocks are sent but not saved. The baseline request's usage already
+            // counts the blocks IT carried, so only the change since then is added (it shrinks when
+            // a block expires); adding the full carried size would count those blocks twice.
+            let carriedDeltaChars = upcomingCarriedCharacterCount() - carriedMemories.carriedCharactersAtUsageBaseline
+            estimatedTokens = lastUsage.inputTokens + lastUsage.outputTokens + (deltaChars + carriedDeltaChars) / 3
         } else {
             // No prior LLM response — fall back to pure character estimate.
             // ~3 characters per token as a conservative estimate.
             // Include tool definitions and per-turn suffix overhead (not stored in history
-            // but sent with every API call and counted against the context window).
+            // but sent with every API call and counted against the context window), and the
+            // carried memory blocks the next request will add.
             estimatedTokens = (conversationHistory.reduce(0) {
                 $0 + $1.estimatedCharacterCount
-            } + apiOverheadChars) / 3
+            } + apiOverheadChars + upcomingCarriedCharacterCount()) / 3
         }
 
         guard estimatedTokens > pruneThresholdTokens else { return }
@@ -4998,6 +5048,16 @@ public actor AgentActor {
 
         // Non-Brown sliding-window prune (Smith doesn't use tool calls the same way).
         pruneNonBrownHistory(inputBudget: inputBudgetTokens)
+    }
+
+    /// Characters the carried memory blocks will add to the next request (`CarriedMemories`), or to
+    /// the history messages in `anchorRange` only.
+    private func upcomingCarriedCharacterCount(anchoredIn anchorRange: Range<Int>? = nil) -> Int {
+        carriedMemories.upcomingCarriedCharacterCount(
+            history: conversationHistory,
+            historyRewriteCount: historyRewriteCount,
+            anchorRange: anchorRange
+        )
     }
 
     /// Sliding-window prune for non-Brown agents. Keeps ~35% of recent messages.
@@ -5211,8 +5271,12 @@ public actor AgentActor {
             return false
         }
 
-        // Extract the last complete tool exchange before clearing history.
-        let lastExchange = extractLastToolExchange()
+        // Extract the last complete tool exchange before clearing history, with what the carried
+        // memories anchored inside it will add to a request.
+        let lastExchange = extractLastToolExchange().map { exchange in
+            (exchange: exchange, carriedChars: upcomingCarriedCharacterCount(anchoredIn: exchange.historyRange))
+        }
+        let historyRewriteCountAtExtraction = historyRewriteCount
 
         let instruction = """
             \(briefing)
@@ -5243,20 +5307,37 @@ public actor AgentActor {
         //
         // Guard against infinite rebuild loops: if the base history plus the last exchange
         // would still exceed the prune threshold, drop the exchange. The task's progress
-        // updates already capture what was accomplished.
-        if !lastExchange.isEmpty {
+        // updates already capture what was accomplished. The carried memory blocks on the
+        // exchange's results count against that budget too: they ride along when the exchange is
+        // kept, and a rebuild that ignored them could land over the threshold on every attempt
+        // until the rebuild-loop guard stops the worker.
+        var keptExchange: (oldRange: Range<Int>, newStart: Int)?
+        if let lastExchange {
             let baseChars = conversationHistory.reduce(0) { $0 + $1.estimatedCharacterCount }
-            let exchangeChars = lastExchange.reduce(0) { $0 + $1.estimatedCharacterCount }
-            let estimatedTokens = (baseChars + exchangeChars + apiOverheadChars) / 3
+            let exchangeChars = lastExchange.exchange.messages.reduce(0) { $0 + $1.estimatedCharacterCount }
+            let estimatedTokens = (baseChars + exchangeChars + lastExchange.carriedChars + apiOverheadChars) / 3
 
             if estimatedTokens <= pruneThresholdTokens {
-                conversationHistory.append(contentsOf: lastExchange)
+                keptExchange = (oldRange: lastExchange.exchange.historyRange, newStart: conversationHistory.count)
+                conversationHistory.append(contentsOf: lastExchange.exchange.messages)
             }
         }
 
         lastTurnMessageCount = conversationHistory.count
         llmTurns.removeAll()
-        markHistoryRewritten()
+        // Memories carried on the kept exchange follow it to its new position — a hit retrieved by
+        // the very last results must reach the worker's next request. Everything else is dropped,
+        // and so is everything when the history was rewritten while the update above was saved (the
+        // exchange's old range then names nothing).
+        if let keptExchange, historyRewriteCount == historyRewriteCountAtExtraction {
+            markHistoryRewritten(anchors: .remap { oldIndex in
+                keptExchange.oldRange.contains(oldIndex)
+                    ? keptExchange.newStart + (oldIndex - keptExchange.oldRange.lowerBound)
+                    : nil
+            })
+        } else {
+            markHistoryRewritten()
+        }
         hasUnprocessedInput = true
         pushLiveContext()
 
@@ -5289,7 +5370,13 @@ public actor AgentActor {
     /// Walks backward to find the last assistant message that contains tool calls, then
     /// collects all consecutive `.tool` result messages that follow it. Returns the
     /// complete sequence (assistant + tool results) or an empty array if none found.
-    private func extractLastToolExchange() -> [LLMMessage] {
+    /// The last complete assistant tool-call turn and its results, and where they sit in the history.
+    struct LastToolExchange {
+        let messages: [LLMMessage]
+        let historyRange: Range<Int>
+    }
+
+    private func extractLastToolExchange() -> LastToolExchange? {
         // Find the last assistant message with tool calls.
         var assistantIndex: Int?
         for i in stride(from: conversationHistory.count - 1, through: 0, by: -1) {
@@ -5304,7 +5391,7 @@ public actor AgentActor {
             break
         }
 
-        guard let aIdx = assistantIndex else { return [] }
+        guard let aIdx = assistantIndex else { return nil }
 
         // Collect the assistant message and all consecutive tool results after it.
         var exchange = [conversationHistory[aIdx]]
@@ -5315,7 +5402,8 @@ public actor AgentActor {
         }
 
         // Only return if we have at least one tool result (a complete pair).
-        return exchange.count >= 2 ? exchange : []
+        guard exchange.count >= 2 else { return nil }
+        return LastToolExchange(messages: exchange, historyRange: aIdx..<nextIdx)
     }
 
     /// Logs HTTP 400 errors that were NOT classified as context overflow, so we can

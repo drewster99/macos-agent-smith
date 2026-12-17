@@ -868,6 +868,7 @@ final class AppViewModel {
         var apiTypes: [AgentRole: ProviderAPIType] = [:]
         var visionByRole: [AgentRole: Bool] = [:]
         var documentsByRole: [AgentRole: Bool] = [:]
+        var thinkingReplayByRole: [AgentRole: PreservedThinkingReplay] = [:]
         for role in AgentRole.allCases {
             guard let assignment = agentAssignments[role], !assignment.modelID.isEmpty else { continue }
             let providerID = assignment.providerID
@@ -887,6 +888,7 @@ final class AppViewModel {
             }
             providers[role] = shared.llmKit.makeProvider(configuration: resolved, provider: modelProvider)
             apiTypes[role] = modelProvider.apiType
+            thinkingReplayByRole[role] = PreservedThinkingReplay(endpoint: modelProvider.endpoint)
             let injection = resolveInjectionCapabilities(providerID: providerID, modelID: modelID, roleLabel: role.displayName)
             visionByRole[role] = injection.vision
             documentsByRole[role] = injection.documents
@@ -943,6 +945,7 @@ final class AppViewModel {
             providerAPITypes: apiTypes,
             supportsVisionByRole: visionByRole,
             supportsDocumentsByRole: documentsByRole,
+            preservedThinkingReplayByRole: thinkingReplayByRole,
             agentTuning: tuning,
             semanticSearchEngine: engine,
             usageStore: shared.usageStore,
@@ -2239,6 +2242,7 @@ final class AppViewModel {
         var apiTypes: [AgentRole: ProviderAPIType] = [:]
         var visionByRole: [AgentRole: Bool] = [:]
         var documentsByRole: [AgentRole: Bool] = [:]
+        var thinkingReplayByRole: [AgentRole: PreservedThinkingReplay] = [:]
         for role in AgentRole.allCases {
             guard let assignment = agentAssignments[role], !assignment.modelID.isEmpty else { continue }
             let providerID = assignment.providerID
@@ -2264,12 +2268,13 @@ final class AppViewModel {
             }
             providers[role] = shared.llmKit.makeProvider(configuration: resolved, provider: modelProvider)
             apiTypes[role] = modelProvider.apiType
+            thinkingReplayByRole[role] = PreservedThinkingReplay(endpoint: modelProvider.endpoint)
             let injection = resolveInjectionCapabilities(providerID: providerID, modelID: modelID, roleLabel: role.displayName)
             visionByRole[role] = injection.vision
             documentsByRole[role] = injection.documents
         }
         guard !providers.isEmpty else { return }
-        await runtime.setProviders(providers: providers, configurations: configurations, apiTypes: apiTypes, supportsVisionByRole: visionByRole, supportsDocumentsByRole: documentsByRole)
+        await runtime.setProviders(providers: providers, configurations: configurations, apiTypes: apiTypes, supportsVisionByRole: visionByRole, supportsDocumentsByRole: documentsByRole, preservedThinkingReplayByRole: thinkingReplayByRole)
         logger.info("Refreshed LLM providers for roles: \(providers.keys.map(\.displayName).sorted().joined(separator: ", "), privacy: .public)")
     }
 
