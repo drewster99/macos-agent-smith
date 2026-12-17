@@ -122,15 +122,23 @@ struct ProvideHelpTool: AgentTool {
             if brownWasSpawned { _ = await context.terminateAgent(brownID, context.agentID) }
             return .failure("The request or its worker changed while preparing the answer. The answer was not delivered.")
         }
+        var metadata: [String: AnyCodable] = [
+            "messageKind": .kind(.helpProvided),
+            "taskTitle": .string(task.title)
+        ]
+        if brownWasSpawned {
+            // A new worker gets its briefing through the runtime's one delivery, which also hands
+            // over the task's attachments and its pinned memories — a channel message carries
+            // neither. The row below stays for the user, marked so no agent takes it in twice.
+            await context.deliverTaskBriefing(brownID, taskID, content)
+            ChannelMessage.stampingTranscriptOnly(into: &metadata)
+        }
         await context.post(ChannelMessage(
             sender: .agent(context.agentRole),
             recipientID: brownID,
             recipient: .agent(.brown),
             content: content,
-            metadata: [
-                "messageKind": .kind(.helpProvided),
-                "taskTitle": .string(task.title)
-            ]
+            metadata: metadata
         ))
 
         if briefingMissing {

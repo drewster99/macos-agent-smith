@@ -71,6 +71,7 @@ public enum MemoryActivityPresentation {
         case .retrieval(.validatorReview): return "Validator review"
         case .retrieval(.securityScoping): return "Security tool scoping"
         case .retrieval(.securityToolReview): return "Security tool review"
+        case .retrieval(.workerToolResult): return "Worker tool result"
         case .agentSearchMemory(let role): return "Agent search_memory (\(role.displayName))"
         case .memoryBrowser: return "Memory Browser"
         case .memoryConsolidationCandidateSearch: return "Memory consolidation candidate search"

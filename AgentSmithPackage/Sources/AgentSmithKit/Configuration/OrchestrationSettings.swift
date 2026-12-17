@@ -40,7 +40,7 @@ extension RetrievalToggle {
     }
 }
 
-// MARK: - Retrieval settings (all five points)
+// MARK: - Retrieval settings (all six points)
 
 /// Memory / prior-task retrieval, per point in the orchestration where a lookup can run. Each point
 /// is its own ``RetrievalToggle``; the injection SITE and cost differ per point (see the individual
@@ -57,21 +57,29 @@ public struct RetrievalSettings: Codable, Sendable, Equatable {
     /// Before the Security Agent scopes the tool set on task start.
     public var beforeSecurityScoping: RetrievalToggle
     /// Before the Security Agent reviews an individual tool call. This point runs on EVERY tool call
-    /// in the system, so its cost is the highest of the five — a query embedding + corpus scan per call.
+    /// in the system, on a query dominated by the task description, so its cost is the highest of the six — a
+    /// query embedding + corpus scan per reviewed call.
     public var beforeSecurityToolReview: RetrievalToggle
+    /// After a worker's tool call executes: memories hit by the call (tool name + arguments) and, for
+    /// an error result, by the error, carried on that result (`WorkerToolMemoryRetrieval`). Runs once
+    /// or twice per executed worker call, on a short call-only query (~55 ms, measured 2026-12-12), so
+    /// it is far cheaper than the security review's description-dominated query.
+    public var beforeWorkerToolResult: RetrievalToggle
 
     public init(
         newTask: RetrievalToggle,
         userMessage: RetrievalToggle,
         beforeValidatorReview: RetrievalToggle,
         beforeSecurityScoping: RetrievalToggle,
-        beforeSecurityToolReview: RetrievalToggle
+        beforeSecurityToolReview: RetrievalToggle,
+        beforeWorkerToolResult: RetrievalToggle
     ) {
         self.newTask = newTask
         self.userMessage = userMessage
         self.beforeValidatorReview = beforeValidatorReview
         self.beforeSecurityScoping = beforeSecurityScoping
         self.beforeSecurityToolReview = beforeSecurityToolReview
+        self.beforeWorkerToolResult = beforeWorkerToolResult
     }
 
     /// Explicit decoding so a settings file written before a retrieval point existed still loads: a
@@ -88,6 +96,8 @@ public struct RetrievalSettings: Codable, Sendable, Equatable {
             ?? shipped.beforeSecurityScoping
         beforeSecurityToolReview = try container.decodeIfPresent(RetrievalToggle.self, forKey: .beforeSecurityToolReview)
             ?? shipped.beforeSecurityToolReview
+        beforeWorkerToolResult = try container.decodeIfPresent(RetrievalToggle.self, forKey: .beforeWorkerToolResult)
+            ?? shipped.beforeWorkerToolResult
     }
 }
 
@@ -99,24 +109,28 @@ public struct RetrievalSettingsOverride: Codable, Sendable, Equatable {
     public var beforeValidatorReview: RetrievalToggleOverride
     public var beforeSecurityScoping: RetrievalToggleOverride
     public var beforeSecurityToolReview: RetrievalToggleOverride
+    public var beforeWorkerToolResult: RetrievalToggleOverride
 
     public init(
         newTask: RetrievalToggleOverride = .init(),
         userMessage: RetrievalToggleOverride = .init(),
         beforeValidatorReview: RetrievalToggleOverride = .init(),
         beforeSecurityScoping: RetrievalToggleOverride = .init(),
-        beforeSecurityToolReview: RetrievalToggleOverride = .init()
+        beforeSecurityToolReview: RetrievalToggleOverride = .init(),
+        beforeWorkerToolResult: RetrievalToggleOverride = .init()
     ) {
         self.newTask = newTask
         self.userMessage = userMessage
         self.beforeValidatorReview = beforeValidatorReview
         self.beforeSecurityScoping = beforeSecurityScoping
         self.beforeSecurityToolReview = beforeSecurityToolReview
+        self.beforeWorkerToolResult = beforeWorkerToolResult
     }
 
     public var isEmpty: Bool {
         newTask.isEmpty && userMessage.isEmpty && beforeValidatorReview.isEmpty
             && beforeSecurityScoping.isEmpty && beforeSecurityToolReview.isEmpty
+            && beforeWorkerToolResult.isEmpty
     }
 
     /// Explicit decoding: an override written before a retrieval point existed has no key for it,
@@ -128,6 +142,7 @@ public struct RetrievalSettingsOverride: Codable, Sendable, Equatable {
         beforeValidatorReview = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeValidatorReview) ?? .init()
         beforeSecurityScoping = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeSecurityScoping) ?? .init()
         beforeSecurityToolReview = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeSecurityToolReview) ?? .init()
+        beforeWorkerToolResult = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeWorkerToolResult) ?? .init()
     }
 }
 
@@ -138,7 +153,8 @@ extension RetrievalSettings {
             userMessage: userMessage.applying(override.userMessage),
             beforeValidatorReview: beforeValidatorReview.applying(override.beforeValidatorReview),
             beforeSecurityScoping: beforeSecurityScoping.applying(override.beforeSecurityScoping),
-            beforeSecurityToolReview: beforeSecurityToolReview.applying(override.beforeSecurityToolReview)
+            beforeSecurityToolReview: beforeSecurityToolReview.applying(override.beforeSecurityToolReview),
+            beforeWorkerToolResult: beforeWorkerToolResult.applying(override.beforeWorkerToolResult)
         )
     }
 
@@ -150,6 +166,7 @@ extension RetrievalSettings {
         case .validatorReview: return beforeValidatorReview
         case .securityScoping: return beforeSecurityScoping
         case .securityToolReview: return beforeSecurityToolReview
+        case .workerToolResult: return beforeWorkerToolResult
         }
     }
 }
@@ -164,6 +181,7 @@ public enum RetrievalSource: String, Sendable, CaseIterable {
     case validatorReview = "validator-review"
     case securityScoping = "security-scoping"
     case securityToolReview = "security-tool-review"
+    case workerToolResult = "worker-tool-result"
 }
 
 // MARK: - Coordinator digest interval
@@ -353,7 +371,7 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
     /// their per-point historical defaults: new-task memory+task ON; user-message memory ON / task
     /// OFF; validator-review both OFF (memory OFF preserves validator determinism — its audit hash
     /// does not cover injected memories); security-scoping both OFF; security-tool-review memory ON /
-    /// task OFF. The coordinator digest runs every ``CoordinatorDigestInterval/defaultMinutes``. This is
+    /// task OFF; worker-tool-result memory ON / task OFF (user decision 2026-12-11). The coordinator digest runs every ``CoordinatorDigestInterval/defaultMinutes``. This is
     /// the ultimate fallback when no shipped/downloaded defaults file loads.
     public static let builtIn = OrchestrationSettings(
         autoRunNextTask: true,
@@ -365,7 +383,8 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
             userMessage: RetrievalToggle(memory: true, task: false),
             beforeValidatorReview: RetrievalToggle(memory: false, task: false),
             beforeSecurityScoping: RetrievalToggle(memory: false, task: false),
-            beforeSecurityToolReview: RetrievalToggle(memory: true, task: false)
+            beforeSecurityToolReview: RetrievalToggle(memory: true, task: false),
+            beforeWorkerToolResult: RetrievalToggle(memory: true, task: false)
         ),
         enableTaskCompletionValidators: true,
         scopeToolSetOnTaskStart: true,

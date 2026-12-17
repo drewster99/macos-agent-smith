@@ -528,7 +528,21 @@ public actor AgentActor {
     /// `tool_calls` message and its `tool_result`s. A concurrent writer (e.g. the
     /// TaskValidationCoordinator informing Smith while he was parked in a long `save_memory`
     /// call) splicing here was the cause of the "tool_call_id did not have response messages" 400s.
-    private var pendingInjectedMessages: [LLMMessage] = []
+    private var pendingInjectedMessages: [PendingInjection] = []
+
+    /// One queued injection, with the task-level memories a briefing carries PINNED on it. The seeds
+    /// travel with the message because their anchor is the history index the message gets when the
+    /// run loop drains it — unknown until then.
+    private struct PendingInjection {
+        let message: LLMMessage
+        /// Empty for anything but a task briefing (`receiveTaskBriefing`).
+        let pinnedBriefingMemories: [CarriedMemoryEntry]
+    }
+
+    /// True once this worker has reported that its tool-result retrieval point is OFF, until a lookup
+    /// runs again. Reported once per OFF stretch, so the log notes the disabled branch without a line
+    /// per call.
+    private var workerToolRetrievalOffReported = false
 
     /// A `/clear` that arrived mid-tool-turn is deferred to the run loop boundary (see
     /// `resetConversationHistory`) so it can't wipe an in-flight assistant `tool_calls` turn and
@@ -807,7 +821,7 @@ public actor AgentActor {
     public func appendUserMessage(_ text: String) {
         // Single-writer invariant: enqueue, never splice directly (see `pendingInjectedMessages`).
         // The run loop drains this at a turn boundary; `pushLiveContext` happens on drain.
-        pendingInjectedMessages.append(.user(text))
+        pendingInjectedMessages.append(PendingInjection(message: .user(text), pinnedBriefingMemories: []))
         hasUnprocessedInput = true
         // Wake an idle loop so the injection is drained and processed promptly rather than waiting
         // out the poll interval — parity with `ingestChannelMessage`. A no-op mid-tool-turn (the
@@ -833,8 +847,24 @@ public actor AgentActor {
     }
 
     public func appendUserMessage(_ text: String, attachments: [Attachment]) {
+        enqueueUserMessage(text, attachments: attachments, pinnedBriefingMemories: [])
+    }
+
+    /// Receives this worker's task briefing (`OrchestrationRuntime.deliverTaskBriefing`, the one
+    /// delivery every start and respawn path uses): arms the first-turn acknowledgement and queues the
+    /// briefing with its attachments, and with the task's memories to carry PINNED on it once it
+    /// enters the history (`CarriedMemoryFraming.workerTaskBriefing`). One actor call, so the
+    /// acknowledgement can never be armed without its briefing or the other way round.
+    func receiveTaskBriefing(_ text: String, attachments: [Attachment], pinnedMemories: [CarriedMemoryEntry]) {
+        acknowledgesTaskOnFirstTurn = true
+        enqueueUserMessage(text, attachments: attachments, pinnedBriefingMemories: pinnedMemories)
+    }
+
+    private func enqueueUserMessage(_ text: String, attachments: [Attachment], pinnedBriefingMemories: [CarriedMemoryEntry]) {
         if attachments.isEmpty {
-            appendUserMessage(text)
+            pendingInjectedMessages.append(PendingInjection(message: .user(text), pinnedBriefingMemories: pinnedBriefingMemories))
+            hasUnprocessedInput = true
+            interruptIdleSleep()
             return
         }
         // Briefing-time injection is the most context-expensive moment in Brown's lifetime —
@@ -852,11 +882,10 @@ public actor AgentActor {
         if !assembled.referenceLines.isEmpty {
             body += "\n" + assembled.referenceLines.joined(separator: "\n")
         }
-        if assembled.images.isEmpty && assembled.documents.isEmpty {
-            pendingInjectedMessages.append(.user(body))
-        } else {
-            pendingInjectedMessages.append(.user(body, images: assembled.images, documents: assembled.documents))
-        }
+        let message: LLMMessage = assembled.images.isEmpty && assembled.documents.isEmpty
+            ? .user(body)
+            : .user(body, images: assembled.images, documents: assembled.documents)
+        pendingInjectedMessages.append(PendingInjection(message: message, pinnedBriefingMemories: pinnedBriefingMemories))
         hasUnprocessedInput = true
         interruptIdleSleep()
     }
@@ -882,7 +911,16 @@ public actor AgentActor {
     /// run loop.
     func drainPendingInjectedMessages() {
         guard !pendingInjectedMessages.isEmpty, !lastTurnAwaitsToolResults else { return }
-        conversationHistory.append(contentsOf: pendingInjectedMessages)
+        for injection in pendingInjectedMessages {
+            conversationHistory.append(injection.message)
+            // A briefing's task-level memories ride pinned on the message it just became.
+            carryMemoryHits(
+                injection.pinnedBriefingMemories,
+                onHistoryMessageAt: conversationHistory.count - 1,
+                framing: .workerTaskBriefing,
+                pinned: true
+            )
+        }
         pendingInjectedMessages.removeAll()
         // Ensure the just-drained messages are actually processed this iteration — matters for
         // the deferred path, where the enqueue's `hasUnprocessedInput` may already be consumed.
@@ -2135,13 +2173,13 @@ public actor AgentActor {
 
                     if consecutiveContextOverflows <= Self.maxContextOverflowRetries {
                         if configuration.role == .brown {
-                            let rebuilt = await rebuildContextFromTask()
+                            let rebuilt = await rebuildContextFromTask(reason: .contextOverflow)
                             if !rebuilt {
                                 // No running task found — fall back to aggressive prune
-                                forceAggressivePrune()
+                                forceAggressivePrune(reason: .contextOverflow)
                             }
                         } else {
-                            forceAggressivePrune()
+                            forceAggressivePrune(reason: .contextOverflow)
                         }
                         await toolContext.post(ChannelMessage(
                             sender: .system,
@@ -2565,11 +2603,11 @@ public actor AgentActor {
                             content: "\(roleName) returned a second consecutive empty response. Attempting context rebuild from task state.",
                             metadata: ["messageKind": .kind(.agentRecovery), "severity": .severity(.warning), "agentRole": .string(configuration.role.rawValue)]
                         ))
-                        let rebuilt = await rebuildContextFromTask()
+                        let rebuilt = await rebuildContextFromTask(reason: .repeatedEmptyResponses)
                         if !rebuilt {
                             // No running task to rebuild from — fall back to aggressive
                             // prune and retry. If the model empties again, strike 3 fires.
-                            forceAggressivePrune()
+                            forceAggressivePrune(reason: .repeatedEmptyResponses)
                         }
                         // rebuildContextFromTask sets hasUnprocessedInput on success;
                         // forceAggressivePrune does not (it's normally followed by a
@@ -2803,6 +2841,7 @@ public actor AgentActor {
                     guard isRunning else { break }
                     let result: String
                     let succeeded: Bool
+                    var memories = WorkerToolMemoryRetrieval.Outcome.notRetrieved
                     let executedTool = activeTools.first(where: { $0.name == call.name })
                     if let tool = executedTool {
                         if let rejection = await rejectionResultIfUnavailable(call, tool: tool) {
@@ -2812,6 +2851,7 @@ public actor AgentActor {
                             let outcome = await executeWithApproval(call, tool: tool)
                             result = outcome.result
                             succeeded = outcome.succeeded
+                            memories = outcome.memories
                         }
                     } else {
                         result = "Unknown tool: \(call.name)"
@@ -2822,6 +2862,7 @@ public actor AgentActor {
                     answeredPositions.insert(segment.positions[offset])
                     updatePostCallFlags(call: call, tool: executedTool, succeeded: succeeded, sentMessage: &sentMessage, calledTaskComplete: &calledTaskComplete, startedWaitingForChildTasks: &startedWaitingForChildTasks, triggeredRuntimeRestart: &triggeredRuntimeRestart)
                     conversationHistory.append(.toolResult(capToolResult(result), callID: call.id))
+                    carryToolResultMemories(memories, onHistoryMessageAt: conversationHistory.count - 1)
                     pushLiveContext()
                     if calledTaskComplete { break toolSegments }
                 }
@@ -2898,6 +2939,9 @@ public actor AgentActor {
                     /// calls (which skip execute entirely). Does NOT include the Security Agent
                     /// security-evaluation LLM call — that gets its own UsageRecord.
                     let executionMs: Int
+                    /// The memories this call retrieved, carried on its result once the batch is
+                    /// resolved in BATCH order (`.notRetrieved` for a call that did not execute).
+                    let memories: WorkerToolMemoryRetrieval.Outcome
                 }
 
                 let role = configuration.role
@@ -2947,6 +2991,7 @@ public actor AgentActor {
                     let result: String
                     var executionMs = 0
                     var succeeded = false
+                    var memories = WorkerToolMemoryRetrieval.Outcome.notRetrieved
                     if disposition.approved {
                         let outcome = await AgentActor.runToolWithTimeout(entry.call, tool: entry.tool, context: ctx) { name, seconds in
                             AgentActor.stopLogger.warning("Tool '\(name, privacy: .public)' execution exceeded \(seconds, privacy: .public)s — cancelled (agent=\(agentIDPrefix, privacy: .public))")
@@ -2954,6 +2999,11 @@ public actor AgentActor {
                         result = outcome.result
                         executionMs = outcome.executionMs
                         succeeded = outcome.succeeded
+                        // Retrieved here, concurrently with the batch's other calls; carried later, on
+                        // the actor, in batch order.
+                        memories = await AgentActor.workerToolMemories(
+                            role: role, call: entry.call, output: outcome.result, succeeded: outcome.succeeded, context: ctx
+                        )
                         // Mirror the sequential `directExecute` path: record the outcome on the
                         // shared tracker so Security Agent's recent-tool-calls context shows whether this
                         // approved call actually succeeded or failed. Without this, parallel
@@ -2965,7 +3015,8 @@ public actor AgentActor {
                         await AgentActor.postToolOutputToChannel(
                             result: result, succeeded: outcome.succeeded, call: entry.call,
                             role: role, context: ctx,
-                            taskTitle: taskTitleForChannel, taskID: currentTask?.id, executionMs: executionMs
+                            taskTitle: taskTitleForChannel, taskID: currentTask?.id, executionMs: executionMs,
+                            retrievedMemories: memories.provenance
                         )
                     } else {
                         if let taskID = currentTask?.id {
@@ -2985,7 +3036,8 @@ public actor AgentActor {
                     return ParallelToolResult(
                         batchIndex: entry.batchIndex, callID: entry.call.id,
                         toolName: entry.call.name, result: result,
-                        succeeded: succeeded, executionMs: executionMs
+                        succeeded: succeeded, executionMs: executionMs,
+                        memories: memories
                     )
                 }
 
@@ -3021,14 +3073,18 @@ public actor AgentActor {
                     let result: String
                     let succeeded: Bool
                     let executionMs: Int
+                    let memories: WorkerToolMemoryRetrieval.Outcome
                 }
                 var merged: [MergedEntry] = []
                 for r in results {
-                    merged.append(MergedEntry(batchIndex: r.batchIndex, callID: r.callID, toolName: r.toolName, result: r.result, succeeded: r.succeeded, executionMs: r.executionMs))
+                    merged.append(MergedEntry(batchIndex: r.batchIndex, callID: r.callID, toolName: r.toolName, result: r.result, succeeded: r.succeeded, executionMs: r.executionMs, memories: r.memories))
                 }
                 for r in preRejections {
-                    merged.append(MergedEntry(batchIndex: r.batchIndex, callID: r.callID, toolName: r.toolName, result: r.result, succeeded: false, executionMs: 0))
+                    merged.append(MergedEntry(batchIndex: r.batchIndex, callID: r.callID, toolName: r.toolName, result: r.result, succeeded: false, executionMs: 0, memories: .notRetrieved))
                 }
+                // Batch order, never completion order (Codex review #14): results are appended, and
+                // their memories carried, by position, so a memory two calls hit lands on the later
+                // position whichever call finished first.
                 for r in merged.sorted(by: { $0.batchIndex < $1.batchIndex }) {
                     answeredPositions.insert(segment.positions[r.batchIndex])
                     turnToolExecutionMs += r.executionMs
@@ -3046,6 +3102,7 @@ public actor AgentActor {
                         triggeredRuntimeRestart: &triggeredRuntimeRestart
                     )
                     conversationHistory.append(.toolResult(capToolResult(r.result), callID: r.callID))
+                    carryToolResultMemories(r.memories, onHistoryMessageAt: conversationHistory.count - 1)
                 }
                 pushLiveContext()
             } else {
@@ -3062,6 +3119,7 @@ public actor AgentActor {
                     // `taskLifecycleTools`), but hardcoding `false` here would silently break
                     // the handoff park the moment one of them stopped being a lifecycle tool.
                     let succeeded: Bool
+                    var memories = WorkerToolMemoryRetrieval.Outcome.notRetrieved
                     let executedTool = activeTools.first(where: { $0.name == call.name })
                     if let tool = executedTool {
                         if let rejection = await rejectionResultIfUnavailable(call, tool: tool) {
@@ -3075,6 +3133,7 @@ public actor AgentActor {
                             let outcome = await executeWithApproval(call, tool: tool, parallelIndex: batchIndex, parallelCount: segment.calls.count, siblingCallSummaries: siblings)
                             result = outcome.result
                             succeeded = outcome.succeeded
+                            memories = outcome.memories
                         }
                     } else {
                         result = "Unknown tool: \(call.name)"
@@ -3085,6 +3144,7 @@ public actor AgentActor {
                     answeredPositions.insert(segment.positions[batchIndex])
                     updatePostCallFlags(call: call, tool: executedTool, succeeded: succeeded, sentMessage: &sentMessage, calledTaskComplete: &calledTaskComplete, startedWaitingForChildTasks: &startedWaitingForChildTasks, triggeredRuntimeRestart: &triggeredRuntimeRestart)
                     conversationHistory.append(.toolResult(capToolResult(result), callID: call.id))
+                    carryToolResultMemories(memories, onHistoryMessageAt: conversationHistory.count - 1)
                     pushLiveContext()
                     // Mirrors the lifecycle branch: once control has been handed off, nothing
                     // further in this turn should run. A no-op today (the lifecycle branch
@@ -3266,8 +3326,10 @@ public actor AgentActor {
 
     /// Evaluates a tool call via SecurityEvaluator, posts channel messages, executes if approved.
     /// Used for sequential tool calls that require approval. Returns the tool's outcome alongside
-    /// its result — a denial is a failure, so post-call control flow never reads it as success.
-    private func executeWithApproval(_ call: LLMToolCall, tool: any AgentTool, parallelIndex: Int = 0, parallelCount: Int = 1, siblingCallSummaries: [String] = []) async -> (result: String, succeeded: Bool) {
+    /// its result — a denial is a failure, so post-call control flow never reads it as success — and
+    /// the memories an EXECUTED call retrieved, for the caller to carry once the result is in the
+    /// history. A call that did not execute retrieves nothing.
+    private func executeWithApproval(_ call: LLMToolCall, tool: any AgentTool, parallelIndex: Int = 0, parallelCount: Int = 1, siblingCallSummaries: [String] = []) async -> (result: String, succeeded: Bool, memories: WorkerToolMemoryRetrieval.Outcome) {
         let toolDef = tool.definition(for: configuration.role)
         let toolParameterDefs = Self.formatToolParameterDefinitions(toolDef.parameters)
 
@@ -3306,7 +3368,7 @@ public actor AgentActor {
             await toolContext.setToolExecutionStatus(call.id, false)
             recordToolOutcome(name: call.name, succeeded: false,
                               output: Self.blockedToolResultMessage(unconfigured))
-            return (Self.blockedToolResultMessage(unconfigured), false)
+            return (Self.blockedToolResultMessage(unconfigured), false, .notRetrieved)
         }
 
         let siblings = siblingCallSummaries.isEmpty ? nil : siblingCallSummaries.joined(separator: "\n")
@@ -3348,12 +3410,16 @@ public actor AgentActor {
 
         if disposition.approved {
             let outcome = await directExecute(call, tool: tool)
+            let memories = await Self.workerToolMemories(
+                role: configuration.role, call: call, output: outcome.result, succeeded: outcome.succeeded, context: toolContext
+            )
             await Self.postToolOutputToChannel(
                 result: outcome.result, succeeded: outcome.succeeded, call: call,
                 role: configuration.role, context: toolContext,
-                taskTitle: channelTaskTitle, taskID: currentTask?.id, executionMs: outcome.executionMs
+                taskTitle: channelTaskTitle, taskID: currentTask?.id, executionMs: outcome.executionMs,
+                retrievedMemories: memories.provenance
             )
-            return (outcome.result, outcome.succeeded)
+            return (outcome.result, outcome.succeeded, memories)
         } else {
             if let task = currentTask {
                 if let update = Self.securityDenialUpdateMessage(
@@ -3367,7 +3433,44 @@ public actor AgentActor {
             // duplicate operation.
             await toolContext.setToolExecutionStatus(call.id, false)
             recordToolOutcome(name: call.name, succeeded: false, output: Self.blockedToolResultMessage(disposition))
-            return (Self.blockedToolResultMessage(disposition), false)
+            return (Self.blockedToolResultMessage(disposition), false, .notRetrieved)
+        }
+    }
+
+    /// The memories an EXECUTED call retrieves for its result (`WorkerToolMemoryRetrieval`). Workers
+    /// only: Smith's per-user-message auto-context is its retrieval point. Static so the parallel
+    /// path's task group can run it alongside the batch's other calls.
+    static func workerToolMemories(
+        role: AgentRole,
+        call: LLMToolCall,
+        output: String,
+        succeeded: Bool,
+        context: ToolContext
+    ) async -> WorkerToolMemoryRetrieval.Outcome {
+        guard role == .brown else { return .notRetrieved }
+        return await WorkerToolMemoryRetrieval.retrieve(
+            toolName: call.name,
+            arguments: call.arguments,
+            output: output,
+            succeeded: succeeded,
+            lookUp: context.lookUpWorkerToolMemories
+        )
+    }
+
+    /// Carries one call's retrieved memories on its tool result at `historyIndex`, or reports the
+    /// disabled branch. Called right after the result is appended, with no suspension in between, in
+    /// the order results are appended — batch order.
+    private func carryToolResultMemories(_ outcome: WorkerToolMemoryRetrieval.Outcome, onHistoryMessageAt historyIndex: Int) {
+        switch outcome {
+        case .notRetrieved:
+            return
+        case .settingOff:
+            guard !workerToolRetrievalOffReported else { return }
+            workerToolRetrievalOffReported = true
+            Self.agentLogger.notice("Agent \(self.configuration.role.rawValue, privacy: .public): worker tool-result memory retrieval is switched off (Orchestration › Memory & Task Search); tool results carry no memories")
+        case .retrieved(let memories):
+            workerToolRetrievalOffReported = false
+            carryMemoryHits(memories.entries, onHistoryMessageAt: historyIndex, framing: .workerToolResult)
         }
     }
 
@@ -3841,13 +3944,17 @@ public actor AgentActor {
         ))
     }
 
+    /// What an empty result's tool-output row shows when it is posted only to record the memories the
+    /// call retrieved.
+    static let emptyToolOutputRowText = "(no output)"
+
     /// Posts tool output to the channel. Static so it can be called from `withTaskGroup`.
     ///
     /// The channel message stores only the display-truncated version of the output to avoid
     /// bloating the SwiftUI view layer with megabytes of data (e.g., binary blobs from osascript).
     /// `taskID` is the task the call was made under, from the caller's snapshot; nil lets the
     /// context's post look it up (agents with no task).
-    static func postToolOutputToChannel(result: String, succeeded: Bool, call: LLMToolCall, role: AgentRole, context: ToolContext, taskTitle: String? = nil, taskID: UUID? = nil, executionMs: Int? = nil) async {
+    static func postToolOutputToChannel(result: String, succeeded: Bool, call: LLMToolCall, role: AgentRole, context: ToolContext, taskTitle: String? = nil, taskID: UUID? = nil, executionMs: Int? = nil, retrievedMemories: RetrievedMemoryProvenance = .nothingRetrieved) async {
         await postToolOutputToChannel(
             result: result,
             succeeded: succeeded,
@@ -3857,7 +3964,8 @@ public actor AgentActor {
             taskTitle: taskTitle,
             taskID: taskID,
             executionMs: executionMs,
-            agentInstanceID: context.agentID
+            agentInstanceID: context.agentID,
+            retrievedMemories: retrievedMemories
         )
     }
 
@@ -3876,12 +3984,16 @@ public actor AgentActor {
         taskTitle: String? = nil,
         taskID: UUID? = nil,
         executionMs: Int? = nil,
-        agentInstanceID: UUID
+        agentInstanceID: UUID,
+        retrievedMemories: RetrievedMemoryProvenance = .nothingRetrieved
     ) async {
         let trimmedResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedResult.isEmpty else { return }
-        let truncated = AgentActor.truncateOutput(trimmedResult, maxLines: 4)
-        let isTruncated = truncated != trimmedResult
+        // An empty result normally gets no row. One that retrieved memories still gets a minimal
+        // row, because the row is the durable record of which memories the call carried.
+        guard !trimmedResult.isEmpty || !retrievedMemories.isEmpty else { return }
+        let displayedResult = trimmedResult.isEmpty ? Self.emptyToolOutputRowText : trimmedResult
+        let truncated = AgentActor.truncateOutput(displayedResult, maxLines: 4)
+        let isTruncated = truncated != displayedResult
         var outputMetadata: [String: AnyCodable] = [
             "requestID": .string(call.id),
             "messageKind": .kind(.toolOutput),
@@ -3906,22 +4018,25 @@ public actor AgentActor {
         if let taskID {
             outputMetadata["taskID"] = .string(taskID.uuidString)
         }
+        // Which memories this call retrieved for its result (the raw per-call hits; a later call in
+        // the same batch may have moved one of them onto its own result).
+        ChannelMessage.stampingRetrievedMemoryContext(retrievedMemories, into: &outputMetadata)
         if isTruncated {
             outputMetadata["truncatedContent"] = .string(truncated)
             // Store a larger excerpt for "Show more" — cap at 10K to avoid bloating the UI.
             let expandedLimit = 10_000
-            if trimmedResult.count > expandedLimit {
-                let remaining = trimmedResult.count - expandedLimit
+            if displayedResult.count > expandedLimit {
+                let remaining = displayedResult.count - expandedLimit
                 outputMetadata["expandedContent"] = .string(
-                    String(trimmedResult.prefix(expandedLimit)) + "\n… (\(remaining) more characters, see conversation history)"
+                    String(displayedResult.prefix(expandedLimit)) + "\n… (\(remaining) more characters, see conversation history)"
                 )
             } else {
-                outputMetadata["expandedContent"] = .string(trimmedResult)
+                outputMetadata["expandedContent"] = .string(displayedResult)
             }
         }
         await post(ChannelMessage(
             sender: sender,
-            content: isTruncated ? truncated : trimmedResult,
+            content: isTruncated ? truncated : displayedResult,
             metadata: outputMetadata,
             taskID: taskID
         ))
@@ -5021,10 +5136,10 @@ public actor AgentActor {
 
         if configuration.role == .brown {
             // Brown rebuilds from task state — clean, no tool-pair stitching issues.
-            let rebuilt = await rebuildContextFromTask()
+            let rebuilt = await rebuildContextFromTask(reason: .sizeLimit)
             if !rebuilt {
                 // No running task — fall back to aggressive prune as a last resort.
-                forceAggressivePrune()
+                forceAggressivePrune(reason: .sizeLimit)
                 return
             }
 
@@ -5155,19 +5270,36 @@ public actor AgentActor {
         case contextOverflow
         /// The model server refused requests for lack of memory.
         case serverMemoryExhaustion
+        /// The context estimate passed the prune threshold before any request failed.
+        case sizeLimit
+        /// The model returned empty responses twice in a row.
+        case repeatedEmptyResponses
 
         /// Completes "…because it …" / "…after …" in the note the model reads.
         var modelFacingCause: String {
             switch self {
             case .contextOverflow: return "a context overflow error"
             case .serverMemoryExhaustion: return "the model server repeatedly ran out of memory processing the request"
+            case .sizeLimit: return "it grew past the context size limit"
+            case .repeatedEmptyResponses: return "the model returned two empty responses in a row"
+            }
+        }
+
+        /// Whether a rebuild for this reason seeds the task's memories again (pinned on the new
+        /// briefing). Not after a request the server refused for its size or its memory use: the
+        /// rebuild exists to send less, and those blocks would be sent again on every request
+        /// (Antigravity review #7). They return only through a later rebuild for another reason.
+        var reseedsTaskMemories: Bool {
+            switch self {
+            case .contextOverflow, .serverMemoryExhaustion: return false
+            case .sizeLimit, .repeatedEmptyResponses: return true
             }
         }
     }
 
     /// Emergency prune for non-Brown agents: keeps system prompt and the most recent 20%
     /// of messages. Brown uses `rebuildContextFromTask` instead.
-    private func forceAggressivePrune(reason: ContextReductionReason = .contextOverflow) {
+    private func forceAggressivePrune(reason: ContextReductionReason) {
         guard conversationHistory.count > 3 else { return }
 
         // Keep only the most recent ~20% of messages (by count, not tokens)
@@ -5261,7 +5393,7 @@ public actor AgentActor {
     /// more dangerous than a truncated one belonging to nobody.
     ///
     /// - Returns: `true` if this agent's task was found and context was rebuilt; `false` otherwise.
-    private func rebuildContextFromTask(reason: ContextReductionReason = .contextOverflow) async -> Bool {
+    private func rebuildContextFromTask(reason: ContextReductionReason) async -> Bool {
         guard let task = await toolContext.taskStore.taskForAgent(agentID: toolContext.agentID) else {
             await postRebuildFailure("it has no assigned task to rebuild from")
             return false
@@ -5300,6 +5432,21 @@ public actor AgentActor {
             conversationHistory[0],  // System prompt
             .user(instruction)
         ]
+        let briefingIndex = conversationHistory.count - 1
+
+        // The task's memories ride again, pinned on the new briefing — unless the server refused the
+        // request (`reseedsTaskMemories`) or they alone would put the rebuilt context over the
+        // threshold, which would rebuild again on every turn until the loop guard stops the worker.
+        var briefingMemories = reason.reseedsTaskMemories ? CarriedMemoryEntry.taskBriefingEntries(for: task) : []
+        var briefingMemoryChars = CarriedMemories.characterCount(ofBlockFor: briefingMemories, framing: .workerTaskBriefing)
+        if !briefingMemories.isEmpty {
+            let baseChars = conversationHistory.reduce(0) { $0 + $1.estimatedCharacterCount }
+            if (baseChars + briefingMemoryChars + apiOverheadChars) / 3 > pruneThresholdTokens {
+                Self.agentLogger.notice("Agent \(self.configuration.role.rawValue, privacy: .public): the rebuilt context has no room for the task's \(briefingMemories.count, privacy: .public) memories; they are not carried")
+                briefingMemories = []
+                briefingMemoryChars = 0
+            }
+        }
 
         // Append the last complete tool exchange so Brown has immediate continuity
         // with what it just did. This is always a valid sequence: assistant (with toolCalls)
@@ -5315,7 +5462,7 @@ public actor AgentActor {
         if let lastExchange {
             let baseChars = conversationHistory.reduce(0) { $0 + $1.estimatedCharacterCount }
             let exchangeChars = lastExchange.exchange.messages.reduce(0) { $0 + $1.estimatedCharacterCount }
-            let estimatedTokens = (baseChars + exchangeChars + lastExchange.carriedChars + apiOverheadChars) / 3
+            let estimatedTokens = (baseChars + briefingMemoryChars + exchangeChars + lastExchange.carriedChars + apiOverheadChars) / 3
 
             if estimatedTokens <= pruneThresholdTokens {
                 keptExchange = (oldRange: lastExchange.exchange.historyRange, newStart: conversationHistory.count)
@@ -5338,6 +5485,8 @@ public actor AgentActor {
         } else {
             markHistoryRewritten()
         }
+        // After the rewrite, which dropped the old briefing's pins with the old history.
+        carryMemoryHits(briefingMemories, onHistoryMessageAt: briefingIndex, framing: .workerTaskBriefing, pinned: true)
         hasUnprocessedInput = true
         pushLiveContext()
 

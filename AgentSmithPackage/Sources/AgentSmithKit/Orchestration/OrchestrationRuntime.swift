@@ -2923,6 +2923,10 @@ public actor OrchestrationRuntime {
     ///
     /// Replaces the prior "post a Smith → Brown channel message" approach, which
     /// duplicated the New Task banner's description in the user-facing transcript.
+    ///
+    /// The task's stored memories and prior tasks are NOT written into this text: it is saved in the
+    /// worker's history and can be posted to the transcript (`provide_help`). They ride as pinned
+    /// carried memories on the briefing message instead (`deliverTaskBriefing`).
     func composeBrownTaskBriefing(for task: AgentTask) async -> String {
         var parts: [String] = []
         // `renderedDescriptionWithTemplateInputs` leads with the `## Template inputs` block, so
@@ -3056,6 +3060,30 @@ public actor OrchestrationRuntime {
         }
 
         return parts.joined(separator: "\n\n")
+    }
+
+    /// The ONE way a worker receives its task briefing (Antigravity review #6): `text` (normally
+    /// `composeBrownTaskBriefing`, plus whatever the path adds), the task's attachments, and its
+    /// task-level memories as PINNED carried entries on the briefing message
+    /// (`CarriedMemoryEntry.taskBriefingEntries`), with the first-turn acknowledgement armed — all in
+    /// one actor call, so nothing can run between arming the acknowledgement and queueing the briefing.
+    /// Every start and respawn path uses it: first start, cold resume, user send-back, a validation
+    /// rejection's respawn, and `provide_help`'s respawn (through `ToolContext.deliverTaskBriefing`).
+    ///
+    /// - Returns: false when the worker is no longer live (torn down while its start was prepared).
+    @discardableResult
+    func deliverTaskBriefing(toWorker workerID: UUID, task: AgentTask, text: String) async -> Bool {
+        guard let worker = supervisor.agent(id: workerID) else {
+            stopLogger.notice("task briefing for \(task.id.uuidString, privacy: .public) not delivered: worker \(workerID.uuidString, privacy: .public) is no longer live")
+            return false
+        }
+        let attachments = await collectTaskAttachments(task)
+        await worker.receiveTaskBriefing(
+            text,
+            attachments: attachments,
+            pinnedMemories: CarriedMemoryEntry.taskBriefingEntries(for: task)
+        )
+        return true
     }
 
     /// Markdown-link representation of an attachment, with a stable `file://` URL when
@@ -3736,12 +3764,13 @@ public actor OrchestrationRuntime {
             return SemanticSearchResults(memories: [], taskSummaries: [])
         }
         do {
+            let gates = Self.cosineGates(for: source)
             let results = try await memoryStore.searchAll(
                 query: query,
                 memoryLimit: memoryLimit,
                 taskLimit: taskLimit,
-                memoryCosineGate: MemoryStore.memoryInjectionCosineGate,
-                taskCosineGate: MemoryStore.taskInjectionCosineGate,
+                memoryCosineGate: gates.memory,
+                taskCosineGate: gates.task,
                 memoryInstruction: MemoryStore.memoryRetrievalInstruction,
                 taskInstruction: MemoryStore.taskRetrievalInstruction,
                 origin: .retrieval(source)
@@ -3768,6 +3797,28 @@ public actor OrchestrationRuntime {
             }
             return SemanticSearchResults(memories: [], taskSummaries: [])
         }
+    }
+
+    /// The relevance gates a retrieval point searches with. A worker's tool-result point uses the
+    /// stricter worker floor on both corpora: its call-only query is short and specific, so the
+    /// general memory gate filters nothing there (`MemoryStore.workerToolMemoryCosineGate`).
+    private static func cosineGates(for source: RetrievalSource) -> (memory: Double, task: Double) {
+        switch source {
+        case .workerToolResult:
+            return (MemoryStore.workerToolMemoryCosineGate,
+                    max(MemoryStore.workerToolMemoryCosineGate, MemoryStore.taskInjectionCosineGate))
+        case .newTask, .smithUserMessage, .validatorReview, .securityScoping, .securityToolReview:
+            return (MemoryStore.memoryInjectionCosineGate, MemoryStore.taskInjectionCosineGate)
+        }
+    }
+
+    /// The worker tool-result retrieval point for one query. OFF (both corpora switched off in the
+    /// resolved settings) is answered as such, so the worker can report its disabled branch instead
+    /// of reading the empty result as "nothing matched".
+    func lookUpWorkerToolMemories(query: String) async -> WorkerToolMemoryLookup {
+        let toggle = orchestrationSettings.retrieval.toggle(for: .workerToolResult)
+        guard toggle.memory || toggle.task else { return .settingOff }
+        return .retrieved(await retrieveContext(source: .workerToolResult, query: query))
     }
 
     /// Sets (or clears, with `enabled == nil`) a per-task user tool override: persists it on the task
@@ -4275,12 +4326,7 @@ public actor OrchestrationRuntime {
         await taskStore.assignAgent(taskID: taskID, agentID: brownID)
         let refreshed = await taskStore.task(id: taskID) ?? task
 
-        let briefing = await composeBrownTaskBriefing(for: refreshed)
-        let attachmentsForBrown = await collectTaskAttachments(refreshed)
-        if let brownAgent = supervisor.agent(id: brownID) {
-            await brownAgent.setAcknowledgesTaskOnFirstTurn()
-            await brownAgent.appendUserMessage(briefing, attachments: attachmentsForBrown)
-        }
+        await deliverTaskBriefing(toWorker: brownID, task: refreshed, text: await composeBrownTaskBriefing(for: refreshed))
         await taskStore.releaseEffects(startEffects)
     }
 
@@ -4746,15 +4792,7 @@ public actor OrchestrationRuntime {
                     // context — all already in the task store; Brown is the only consumer
                     // (Security Agent reads task.description directly). Direct seeding keeps the
                     // data flow clean and stays symmetric with `rebuildContextFromTask`.
-                    let briefing = await composeBrownTaskBriefing(for: resumingTask)
-                    let attachmentsForBrown = await collectTaskAttachments(resumingTask)
-                    if let brownAgent = supervisor.agent(id: brownID) {
-                        // Synthetic ack runs BEFORE any LLM call on Brown's first run-loop
-                        // tick — set it before seeding so the synthetic-tool-call branch
-                        // doesn't accidentally race with the seeded user message.
-                        await brownAgent.setAcknowledgesTaskOnFirstTurn()
-                        await brownAgent.appendUserMessage(briefing, attachments: attachmentsForBrown)
-                    }
+                    await deliverTaskBriefing(toWorker: brownID, task: resumingTask, text: await composeBrownTaskBriefing(for: resumingTask))
                     brownSpawned = true
                 } else {
                     brownSpawned = false
@@ -4903,12 +4941,7 @@ public actor OrchestrationRuntime {
                     await taskStore.updateStatus(id: task.id, status: .running, cause: .workerStartedAtRuntimeStart)
                     await taskStore.assignAgent(taskID: task.id, agentID: brownID)
 
-                    let briefing = await composeBrownTaskBriefing(for: task)
-                    let attachmentsForBrown = await collectTaskAttachments(task)
-                    if let brownAgent = supervisor.agent(id: brownID) {
-                        await brownAgent.setAcknowledgesTaskOnFirstTurn()
-                        await brownAgent.appendUserMessage(briefing, attachments: attachmentsForBrown)
-                    }
+                    await deliverTaskBriefing(toWorker: brownID, task: task, text: await composeBrownTaskBriefing(for: task))
                     autoResumedTasks.append(task)
                 }
                 // The overflow drains as slots free.
@@ -7007,6 +7040,18 @@ public actor OrchestrationRuntime {
             retrieveContext: { [weak self] source, query in
                 await self?.retrieveContext(source: source, query: query)
                     ?? SemanticSearchResults(memories: [], taskSummaries: [])
+            },
+            lookUpWorkerToolMemories: { [weak self] query in
+                // A runtime that is gone retrieves nothing; its agents are being torn down.
+                await self?.lookUpWorkerToolMemories(query: query) ?? .retrieved(SemanticSearchResults(memories: [], taskSummaries: []))
+            },
+            deliverTaskBriefing: { [weak self] workerID, taskID, text in
+                guard let self else { return }
+                guard let task = await self.taskStore.task(id: taskID) else {
+                    retrievalLogger.error("task briefing for worker \(workerID.uuidString, privacy: .public) not delivered: task \(taskID.uuidString, privacy: .public) is not in the store")
+                    return
+                }
+                await self.deliverTaskBriefing(toWorker: workerID, task: task, text: text)
             },
             recordFileRead: { path in
                 filesReadInSession?.record(PathNormalization.normalize(path))

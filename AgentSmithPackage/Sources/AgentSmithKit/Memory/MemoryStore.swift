@@ -641,6 +641,16 @@ public actor MemoryStore {
     public static let taskInjectionCosineGate: Double = 0.66
     public static let memoryInjectionCosineGate: Double = 0.58
 
+    /// The relevance floor for memories carried on a WORKER'S tool results
+    /// (`RetrievalSource.workerToolResult`), stricter than `memoryInjectionCosineGate`. A call-only query
+    /// (tool name + arguments) is short and specific, so its cosines run high: on the 978-call sample
+    /// (`ToolCallRetrievalEvalRunner`, 2026-12-12) the median top match was 0.82, which 0.58 does not
+    /// filter at all. 0.66 kept ~0.86 hits and ~1,000 characters per call. Applied by the runtime as the
+    /// search's gate (before the limit, so three weak hits cannot crowd out a strong one) and again by
+    /// `WorkerToolMemoryRetrieval` on whatever the lookup returned. Re-confirm with the eval runner,
+    /// using `WorkerToolMemoryRetrieval`'s production query builders, when the embedding model changes.
+    public static let workerToolMemoryCosineGate: Double = 0.66
+
     /// Per-pool Qwen3 retrieval instructions, applied query-side at the context-injection sites
     /// (CreateTaskTool, Smith's auto-context). The long task framing measured best for prior-task
     /// retrieval (rec@10 0.95→0.97, MRR +0.02); the short memory framing is ≈ tied with a longer one,

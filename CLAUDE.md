@@ -227,7 +227,7 @@ Model-metadata and probe conventions (`LOCAL` mapping, Standard vs Deep Probe): 
 - † A worker's task binding is `taskForAgent(agentID:)`, never "whatever is running."
 - † Address a worker by TASK (`liveWorkerID(taskID:)`), never by role.
 - † A worker takes in only operational notices about itself (`OrchestrationRuntime.workerAccepts`).
-- † There is ONE worker briefing composer: `OrchestrationRuntime.composeBrownTaskBriefing`.
+- † There is ONE worker briefing composer: `OrchestrationRuntime.composeBrownTaskBriefing`, and ONE delivery: `OrchestrationRuntime.deliverTaskBriefing` (text + attachments + the task's memories pinned as carried memories + first-turn ack) — every start and respawn path, `provide_help` included, goes through it. Task memories are never written into the briefing text.
 - † In the app target, only `@concurrent` means off-main — `async` and `nonisolated` don't.
 - † No continuously-repeating SwiftUI animation; spin with `LayerSpinningSymbol`.
 - Debug/recovery/sanitize utilities should be manually triggered (CLI/menu), never wired into normal startup or hot paths.

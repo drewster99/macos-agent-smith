@@ -224,6 +224,9 @@ struct RetrievalSettingsSection: View {
                 RetrievalGridRow(target: target, title: "Before security tool review",
                     memoryKeyPath: \.retrieval.beforeSecurityToolReview.memory, taskKeyPath: \.retrieval.beforeSecurityToolReview.task,
                     memoryResolvedKeyPath: \.retrieval.beforeSecurityToolReview.memory, taskResolvedKeyPath: \.retrieval.beforeSecurityToolReview.task)
+                RetrievalGridRow(target: target, title: "Worker tool result",
+                    memoryKeyPath: \.retrieval.beforeWorkerToolResult.memory, taskKeyPath: \.retrieval.beforeWorkerToolResult.task,
+                    memoryResolvedKeyPath: \.retrieval.beforeWorkerToolResult.memory, taskResolvedKeyPath: \.retrieval.beforeWorkerToolResult.task)
             }
         }
     }

@@ -37,8 +37,11 @@ public enum ToolPolicy: String, Codable, Sendable, Hashable, CaseIterable {
     /// result is too large (`ToolResultCap`); scoping judges what a task's description calls for and
     /// cannot foresee that.
     /// A blocker can arise on any task, so help is available unless the user opts out.
+    /// `search_memory` because the worker's memory blocks are cut short and name it as the way to the
+    /// full text, and Brown's prompt tells it to search (user decision 2026-12-11). Availability only:
+    /// its calls are still reviewed by the Security Agent (user decision 2026-12-16, Antigravity #12).
     public static let workerToolsApprovedByDefault: Set<String> = [
-        "save_memory", ReadToolOutputTool.toolName, RequestHelpTool.toolName
+        "save_memory", "search_memory", ReadToolOutputTool.toolName, RequestHelpTool.toolName
     ]
 
     /// The policy in force for `tool`: the user's global entry if there is one, else the built-in

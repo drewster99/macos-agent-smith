@@ -287,8 +287,34 @@ Smith's auto-context on it (`carryAutoMemoryContextIfNeeded`, after drains, debo
 handling for preserved thinking is `PreservedThinkingReplay`, threaded from the app per role. A "turn" counts
 a request that got a response (failed attempts do not age entries). Smith's framing note still says "The user
 did not write any of the text inside this block": `MemoryContextBoundaryTests.smithBlockFraming` pins it, so
-the reword waits for permission to update that test. Part B (worker retrieval, briefing seeding, exempt list,
-`search_memory` availability, Brown prompt) is next. Tests: `CarriedMemoriesTests`, `CarriedMemoryAgentTests`.
+the reword waits for permission to update that test. Tests: `CarriedMemoriesTests`, `CarriedMemoryAgentTests`.
+
+PART B IMPLEMENTED 2026-12-16 — `Agents/WorkerToolMemoryRetrieval.swift` (call/error query builders, exempt
+list, 0.66 floor = `MemoryStore.workerToolMemoryCosineGate`, 3 hits per retrieval, entries cut at 600
+characters with "full text: `search_memory`", error hits in a `.forError` section, a hit of both retrievals
+shown once under the error); `RetrievalSource.workerToolResult` / `beforeWorkerToolResult` (memory ON, prior
+tasks OFF; runtime gate per source; OFF answered as `WorkerToolMemoryLookup.settingOff` through
+`ToolContext.lookUpWorkerToolMemories` and logged once per OFF stretch); retrieval only for calls that executed,
+inside each positional result, carried in batch order; tool-output rows stamped with the raw per-call hits
+(`retrievedMemoryContext`), and an empty result that retrieved memories gets a "(no output)" row. Briefings:
+ONE delivery, `OrchestrationRuntime.deliverTaskBriefing` → `AgentActor.receiveTaskBriefing` (text +
+attachments + pinned `CarriedMemoryEntry.taskBriefingEntries` + first-turn ack), used by first start, both
+cold-resume paths, user send-back, the rejection respawn (now composed by `composeBrownTaskBriefing`; its row is
+transcript-only) and `provide_help`'s respawn (`ToolContext.deliverTaskBriefing`; its row is transcript-only).
+Rebuilds: `ContextReductionReason` gained `.sizeLimit` and `.repeatedEmptyResponses` (accurate model-facing
+causes); those re-seed the task memories pinned on the new briefing, `.contextOverflow` and
+`.serverMemoryExhaustion` do not; the seeds are budgeted and dropped when they alone overflow the threshold.
+`search_memory` is in `workerToolsApprovedByDefault` (still Security-reviewed). Brown's prompt describes the
+blocks. Tests: `WorkerToolMemoryRetrievalTests`, `WorkerToolResultRetrievalSettingTests`,
+`WorkerToolMemoryAgentTests`, `WorkerBriefingDeliveryTests`.
+Deviations: `composeBrownTaskBriefing` still returns `String` and `ToolContext.composeTaskBriefing` still returns
+`String?` — existing tests (`RequiredCapabilityTests`, `HelpRequestTests`, `RebuildTaskBindingTests`,
+`RebuildLoopGuardTests`, `HelpAnswerRaceTests`) pin those types. The structured pair is assembled at the one
+delivery instead: the composer's text + `taskBriefingEntries(for:)`, the single source of the seeds. The help
+respawn keeps posting its briefing+answer row (pinned by `HelpRequestTests`), now transcript-only.
+TODO (Codex #21): rerun `ToolCallRetrievalEvalRunner` with the production query builder
+(`WorkerToolMemoryRetrieval.callQuery` / `errorQuery`) and the production gate (`workerToolMemoryCosineGate`,
+applied before the limit) to confirm 0.66. Not run here: it needs the MLX embedding engine.
 
 User decision 2026-12-11: workers (every Brown, coordinators and children alike) receive memory hits tied to
 their tool calls; they currently receive none automatically, while the Security Agent receives memories for

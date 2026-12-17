@@ -1630,16 +1630,9 @@ extension OrchestrationRuntime {
         }
         await taskStore.clearResult(id: taskID)
 
-        var parts: [String] = []
-        if brownWasSpawned {
-            parts.append("## Task: \(task.title)\n\n\(task.description)")
-            if !task.updates.isEmpty {
-                parts.append("## Prior Progress\n" + task.updates.map { "- \($0.message)" }.joined(separator: "\n"))
-            }
-        }
         let count = rejected.count
         let plural = count == 1 ? "criterion was" : "criteria were"
-        parts.append("""
+        let changesRequired = """
             ## Acceptance validation — changes required
             \(count) acceptance \(plural) rejected. Read each rejection below carefully — every one includes \
             what was missing and concrete next steps toward acceptance. For efficiency, address ALL of them \
@@ -1650,18 +1643,29 @@ extension OrchestrationRuntime {
             silently resubmitting.
 
             \(punchList)
-            """)
+            """
 
+        var metadata: [String: AnyCodable] = [
+            "messageKind": .kind(.changesRequested),
+            "taskTitle": .string(task.title),
+            "taskID": .string(taskID.uuidString)
+        ]
+        if brownWasSpawned {
+            // A fresh worker gets the ONE briefing (criteria with their verdicts, steps, progress,
+            // attachments, the task's memories) with the rejections after it, delivered directly.
+            // This used to be a thin title + description + progress copy posted as the message below.
+            let refreshed = await taskStore.task(id: taskID) ?? task
+            let briefing = await composeBrownTaskBriefing(for: refreshed) + "\n\n" + changesRequired
+            await deliverTaskBriefing(toWorker: brownID, task: refreshed, text: briefing)
+            // The row stays so the user sees the rejections; the worker already has them.
+            ChannelMessage.stampingTranscriptOnly(into: &metadata)
+        }
         await channel.post(ChannelMessage(
             sender: .system,
             recipientID: brownID,
             recipient: .agent(.brown),
-            content: parts.joined(separator: "\n\n"),
-            metadata: [
-                "messageKind": .kind(.changesRequested),
-                "taskTitle": .string(task.title),
-                "taskID": .string(taskID.uuidString)
-            ]
+            content: changesRequired,
+            metadata: metadata
         ))
         return true
     }
@@ -1783,13 +1787,13 @@ extension OrchestrationRuntime {
         await taskStore.clearResult(id: taskID)
         await taskStore.addUpdate(id: taskID, message: "Sent back by the user with changes:\n\(feedback)")
         let refreshed = await taskStore.task(id: taskID) ?? task
-        if brownWasSpawned, let brownAgent = supervisor.agent(id: brownID) {
+        if brownWasSpawned {
             // A respawned Brown starts with only its system prompt, so deliver the FULL briefing —
             // which restores `lastBrownContext` (saved at escalation), acceptance criteria, the step
-            // plan, prior updates, and attachments — then the changes. Same mechanism as a fresh start.
-            await brownAgent.setAcknowledgesTaskOnFirstTurn()
+            // plan, prior updates, attachments and the task's memories — then the changes. The same
+            // delivery as a fresh start.
             let briefing = await composeBrownTaskBriefing(for: refreshed) + "\n\n## Changes required by the user\n\(feedback)"
-            await brownAgent.appendUserMessage(briefing, attachments: await collectTaskAttachments(refreshed))
+            await deliverTaskBriefing(toWorker: brownID, task: refreshed, text: briefing)
         } else {
             // A still-live Brown already has the context — just hand it the feedback.
             await channel.post(ChannelMessage(

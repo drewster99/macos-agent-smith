@@ -185,8 +185,10 @@ extension RetrievedMemoryProvenance {
 
 extension ChannelMessage {
     /// Metadata key carrying the memories and prior tasks that were in the prompt behind a security
-    /// review, ABORT, or tool-scoping row. Rows are the durable record (`channel_log.jsonl`);
-    /// `EvaluationRecord` lives in memory only. Written only when something was retrieved.
+    /// review, ABORT, or tool-scoping row — and, on a worker's tool-output row, the memories that call
+    /// retrieved for its result (`WorkerToolMemoryRetrieval`). Rows are the durable record
+    /// (`channel_log.jsonl`); `EvaluationRecord` lives in memory only. Written only when something was
+    /// retrieved.
     public static let retrievedMemoryContextMetadataKey = "retrievedMemoryContext"
 
     /// The provenance stamped on this row, or nil when the row carries none. Throws when the stamp is

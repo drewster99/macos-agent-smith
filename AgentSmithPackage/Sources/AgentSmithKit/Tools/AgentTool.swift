@@ -424,6 +424,15 @@ public struct ToolContext: Sendable {
     /// The one memory/prior-task retrieval entry point (resolved-setting-driven). The CALL is uniform
     /// at every point; the source selects the per-point limits (both off = a cheap empty result).
     public let retrieveContext: @Sendable (RetrievalSource, String) async -> SemanticSearchResults
+    /// The worker tool-result retrieval point (`RetrievalSource.workerToolResult`) for one query. Its
+    /// own entry because the caller must tell OFF from "nothing matched": a worker reports its
+    /// disabled branch (`WorkerToolMemoryRetrieval`).
+    public let lookUpWorkerToolMemories: @Sendable (String) async -> WorkerToolMemoryLookup
+    /// Delivers a task briefing to a freshly spawned worker: `(workerID, taskID, briefingText)`. The
+    /// runtime's ONE delivery (`OrchestrationRuntime.deliverTaskBriefing`), which also hands over the
+    /// task's attachments and its pinned task-level memories and arranges the first-turn
+    /// acknowledgement — a channel message can carry none of the last two. For `provide_help`'s respawn.
+    public let deliverTaskBriefing: @Sendable (UUID, UUID, String) async -> Void
     /// Records that a file at the given path was successfully read during this agent session.
     public let recordFileRead: @Sendable (String) -> Void
     /// Returns true if the file at the given path was read during this agent session.
@@ -546,6 +555,10 @@ public struct ToolContext: Sendable {
         extractWebContent: @escaping @Sendable (String, String) async -> String? = { _, _ in nil },
         autoAdvanceEnabled: @escaping @Sendable () async -> Bool = { true },
         retrieveContext: @escaping @Sendable (RetrievalSource, String) async -> SemanticSearchResults = { _, _ in SemanticSearchResults(memories: [], taskSummaries: []) },
+        // Unwired (no runtime): the point reads as switched off, so nothing is retrieved and the
+        // worker's disabled branch says so.
+        lookUpWorkerToolMemories: @escaping @Sendable (String) async -> WorkerToolMemoryLookup = { _ in .settingOff },
+        deliverTaskBriefing: @escaping @Sendable (UUID, UUID, String) async -> Void = { _, _, _ in },
         recordFileRead: @escaping @Sendable (String) -> Void = { _ in },
         hasFileBeenRead: @escaping @Sendable (String) -> Bool = { _ in false },
         // Every production code path wires these through to the shared ToolExecutionTracker.
@@ -621,6 +634,8 @@ public struct ToolContext: Sendable {
         self.extractWebContent = extractWebContent
         self.autoAdvanceEnabled = autoAdvanceEnabled
         self.retrieveContext = retrieveContext
+        self.lookUpWorkerToolMemories = lookUpWorkerToolMemories
+        self.deliverTaskBriefing = deliverTaskBriefing
         self.recordFileRead = recordFileRead
         self.hasFileBeenRead = hasFileBeenRead
         self.setToolExecutionStatus = setToolExecutionStatus
