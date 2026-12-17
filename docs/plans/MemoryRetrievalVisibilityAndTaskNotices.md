@@ -346,15 +346,18 @@ the same calls.
   anchor is the anchor message's INDEX in `conversationHistory`, stamped with `historyRewriteCount`.
   `LLMMessage` has no message ID, and the tool-call ID cannot serve: some servers reuse `call_0` every turn,
   and `ModelSwitchHistory` reissues every tool-call ID on a model switch. Any history rewrite that removes or
-  reorders messages (`markHistoryRewritten`: prune, compaction splice, `/clear`) drops all carried memories
-  (they return on the next hit). A model switch rewrites messages in place; verify `ModelSwitchHistory.adapt`
+  reorders messages (`markHistoryRewritten`: `/clear`, an overflow prune) drops all carried memories (they
+  return on the next hit). A rewrite that keeps a contiguous tail (Smith's sliding-window prune, the
+  compaction splice, a Brown rebuild keeping its last exchange) remaps the anchors on the kept messages and
+  drops the rest (decided in the post-implementation recheck, so the block Smith carries survives the prune it
+  can trigger). A model switch rewrites messages in place; verify `ModelSwitchHistory.adapt`
   keeps the count and order, and treat it as a dropping rewrite if it does not. Worker and Smith anchors work
   the same way. When each request is built (the one seam:
   `messagesForLLM = conversationHistory`, AgentActor.swift ~1860), a copy of the history gets, on each anchor
   message, one Phase 1 labeled block holding the memories anchored there.
   - A memory that hits again MOVES to the newest result that retrieved it: one copy, ever.
   - A memory that does not hit again stays on its anchor and recedes into history as the conversation moves on.
-  - It is dropped after `carriedMemoryMaximumTurns` turns (10) since its last hit, or on a history rewrite.
+  - It is dropped after `carriedMemoryMaximumTurns` turns (10) since its last hit, or when a history rewrite removes its message.
     Either way it can come back on a later hit. A "turn" is one LLM request by that agent.
   - At most `carriedMemoryMaximumCount` unpinned memories (9) are carried at once; past that, the one with the
     oldest last hit is dropped first. Pinned briefing memories (up to 6) do not count toward the cap
@@ -432,8 +435,8 @@ Tests:
 - the same memory from both retrievals on one call → shown once (in the error block);
 - carried memories: never present in `conversationHistory`; present in the request on their anchor message;
 - a re-hit moves the memory to the newest result (exactly one copy in the request);
-- a memory with no re-hit for 10 turns disappears from the request; any history rewrite drops all carried
-  memories; a model switch keeps them (if `adapt` keeps positions);
+- a memory with no re-hit for 10 turns disappears from the request; a rewrite drops the carried memories
+  whose messages it removes and keeps the rest on their moved messages; a model switch keeps them (if `adapt` keeps positions);
 - more than 9 carried → the oldest last hit is dropped first;
 - the context-size estimate includes the carried blocks;
 - two results with the same `call_0` tool-call ID: the memory stays on the right one (index anchor);
