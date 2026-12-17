@@ -570,6 +570,28 @@ public actor NotificationBroker {
         return claimed.map(\.notification.id)
     }
 
+    /// The recipient was handed these deliveries and found them obsolete on arrival (a coordinator
+    /// digest for a wait that has already ended): take them out of the durable outbox and settle each
+    /// `.dropped(.withdrawn)` instead of `.delivered`. `withdraw` cannot do this — it leaves a leased
+    /// item alone by design. Guarded like `acknowledgeDeliveries`: an older `leaseGeneration` (a
+    /// torn-down recipient) or an id this recipient does not hold leased is ignored, so a late call
+    /// cannot drop an item a successor was re-handed. Returns the ids dropped.
+    @discardableResult
+    public func dropLeased(_ ids: [NotificationID], for recipient: Recipient, leaseGeneration generation: Int, reason: String) async -> [NotificationID] {
+        guard generation == (leaseGeneration[recipient] ?? 0) else { return [] }
+        let dropping = Set(ids).intersection(leased[recipient] ?? [])
+        guard !dropping.isEmpty else { return [] }
+        // Synchronous, before any suspension: nothing can acknowledge or re-lease these in between.
+        let claimed = pendingDelivery.filter { dropping.contains($0.notification.id) }
+        pendingDelivery.removeAll { dropping.contains($0.notification.id) }
+        leased[recipient]?.subtract(dropping)
+        for item in claimed {
+            await settle(item.notification, .dropped(reason: .withdrawn), reason: reason)
+        }
+        await flushPendingDelivery()
+        return claimed.map(\.notification.id)
+    }
+
     /// The recipient has finished acting on these deliveries: remove them from the durable outbox and
     /// record them delivered. `leaseGeneration` is the value `resetLease` returned when this recipient
     /// was wired; an acknowledgement from an older generation (a torn-down recipient) is ignored, as

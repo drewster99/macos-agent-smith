@@ -14,11 +14,15 @@ import Foundation
 @Suite("Brown activity digest")
 struct BrownActivityDigestTests {
 
+    /// The task the digest covers. Activity is attributed by each message's stamped task.
+    private static let supervisedTask = AgentTask(title: "Supervised", description: "d")
+
     private static func brownToolRequest(tool: String) -> ChannelMessage {
         ChannelMessage(
             sender: .agent(.brown),
             content: "\(tool): doing work",
-            metadata: ["messageKind": .string("tool_request"), "tool": .string(tool)]
+            metadata: ["messageKind": .string("tool_request"), "tool": .string(tool)],
+            taskID: supervisedTask.id
         )
     }
 
@@ -31,7 +35,7 @@ struct BrownActivityDigestTests {
         await channel.post(ChannelMessage(sender: .agent(.smith), content: "No action needed."))
         await channel.post(ChannelMessage(sender: .system, content: "some unrelated system note"))
 
-        let digest = await OrchestrationRuntime.assembleBrownActivityDigest(channel: channel, since: since)
+        let digest = await OrchestrationRuntime.assembleBrownActivityDigest(channel: channel, since: since, supervising: [Self.supervisedTask])
         #expect(digest == nil)
     }
 
@@ -43,7 +47,7 @@ struct BrownActivityDigestTests {
         await channel.post(Self.brownToolRequest(tool: "glob"))
         await channel.post(ChannelMessage(sender: .agent(.smith), content: "No action needed."))
 
-        let digest = await OrchestrationRuntime.assembleBrownActivityDigest(channel: channel, since: since)
+        let digest = await OrchestrationRuntime.assembleBrownActivityDigest(channel: channel, since: since, supervising: [Self.supervisedTask])
         let unwrapped = try? #require(digest)
         #expect(unwrapped?.contains("1 tool call") == true)
     }
@@ -53,7 +57,8 @@ struct BrownActivityDigestTests {
         let channel = MessageChannel()
         let digest = await OrchestrationRuntime.assembleBrownActivityDigest(
             channel: channel,
-            since: Date(timeIntervalSinceNow: -60)
+            since: Date(timeIntervalSinceNow: -60),
+            supervising: [Self.supervisedTask]
         )
         #expect(digest == nil)
     }

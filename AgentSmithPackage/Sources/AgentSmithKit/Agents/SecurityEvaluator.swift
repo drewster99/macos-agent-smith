@@ -1177,7 +1177,7 @@ actor SecurityEvaluator {
                             "severity": .severity(.error),
                             "agentRole": .string(AgentRole.securityAgent.rawValue)
                         ]
-                    ), model: model)
+                    ), taskID: taskID.flatMap { UUID(uuidString: $0) }, model: model)
                 }
                 continue
             }
@@ -1212,7 +1212,7 @@ actor SecurityEvaluator {
                     sender: .system,
                     content: "Security review: ABORT — \(msg)",
                     metadata: abortMetadata
-                ), model: model)
+                ), taskID: taskID.flatMap { UUID(uuidString: $0) }, model: model)
                 await abort(msg, .securityAgent)
             }
 

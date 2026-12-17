@@ -219,6 +219,16 @@ Tests:
 
 ## Phase 5 — Periodic child-activity digest for a coordinator (modeled on Smith's digest)
 
+Status: IMPLEMENTED 2026-12-16 (`buildBrownActivityDigest` in `Orchestration/BrownActivityDigest.swift`,
+`CoordinatorDigestDelivery` / `CoordinatorDigestClock`, `NotificationBroker.dropLeased`,
+`AgentActor.checkCoordinatorDigest` / `separatingObsoleteDigests`, setting `coordinatorDigestInterval`;
+tests in `CoordinatorDigestTests`, `BrownActivityDigestTests` adjusted for attribution). Decisions: the
+setting is named `coordinatorDigestInterval` (an `.off | .minutes(n)` enum, 1–240, on disk `"off"` or a
+number) rather than `coordinatorDigestMinutes`; the clock runs from the START of each park (every wake ends
+in a new park, so "from the last wake" and "a note resets it" both hold) and each attempt starts the next
+window; Smith's digest covers the tasks `CoordinatorTaskBriefing.route` sends to Smith; the coordinator's
+digest counts its children's transcript-only update rows, Smith's does not.
+
 User decisions 2026-12-11: keep the park; give a coordinator a periodic digest like Smith's Brown-activity
 digest, on a long interval (default 15 minutes).
 

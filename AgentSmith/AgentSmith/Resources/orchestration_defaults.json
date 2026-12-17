@@ -14,5 +14,6 @@
   "scopeToolSetOnTaskStart": true,
   "reviewSmithToolCalls": true,
   "reviewBrownToolCalls": true,
-  "reviewValidatorToolCalls": true
+  "reviewValidatorToolCalls": true,
+  "coordinatorDigestInterval": 15
 }

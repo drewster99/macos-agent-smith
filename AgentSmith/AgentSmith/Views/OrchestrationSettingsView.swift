@@ -38,14 +38,19 @@ enum OrchestrationOverrideTarget {
     }
 
     func write(_ keyPath: WritableKeyPath<OrchestrationSettingsOverride, Bool?>, _ value: TriStateOverride) {
+        set(keyPath, to: value.asOptional)
+    }
+
+    /// Sets one override field (`nil` = inherit) in whichever layer this target edits.
+    func set<Value>(_ keyPath: WritableKeyPath<OrchestrationSettingsOverride, Value?>, to value: Value?) {
         switch self {
         case .appWide(let shared):
             var o = shared.orchestrationAppOverride
-            o[keyPath: keyPath] = value.asOptional
+            o[keyPath: keyPath] = value
             shared.setOrchestrationAppOverride(o)
         case .session(let vm):
             var o = vm.orchestrationOverride ?? OrchestrationSettingsOverride()
-            o[keyPath: keyPath] = value.asOptional
+            o[keyPath: keyPath] = value
             vm.orchestrationOverride = o.isEmpty ? nil : o   // empty normalizes back to "inherit"
         }
     }
@@ -92,6 +97,8 @@ struct OrchestrationOverrideForm: View {
             ValidatorSettingsSection(target: target)
             Divider()
             SecuritySettingsSection(target: target)
+            Divider()
+            CoordinatorTaskSettingsSection(target: target)
         }
     }
 }
@@ -325,6 +332,120 @@ struct SecuritySettingsSection: View {
                 description: "Review validator evidence reads (read-only). Off auto-approves them, still recorded as review-disabled.",
                 overrideKeyPath: \.reviewValidatorToolCalls,
                 resolvedKeyPath: \.reviewValidatorToolCalls)
+        }
+    }
+}
+
+// MARK: - Coordinator tasks
+
+struct CoordinatorTaskSettingsSection: View {
+    let target: OrchestrationOverrideTarget
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Coordinator Tasks").font(AppFonts.sectionHeader)
+            CoordinatorDigestIntervalRow(target: target)
+        }
+    }
+}
+
+/// What a layer says about the coordinator digest interval: inherit it, turn it off, or set minutes.
+/// The row's segmented control; the minutes themselves are the stepper's.
+enum CoordinatorDigestOverrideChoice: String, CaseIterable, Identifiable {
+    case inherit, off, every
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .inherit: return "Default"
+        case .off: return "Off"
+        case .every: return "Every…"
+        }
+    }
+
+    init(_ override: CoordinatorDigestInterval?) {
+        switch override {
+        case nil: self = .inherit
+        case .off?: self = .off
+        case .minutes?: self = .every
+        }
+    }
+}
+
+/// The coordinator digest row: title and resolved value, description, then Default / Off / Every…
+/// with a minutes stepper that edits the forced interval.
+struct CoordinatorDigestIntervalRow: View {
+    let target: OrchestrationOverrideTarget
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Child-task digest").font(.headline)
+                Spacer()
+                CoordinatorDigestResolvedLabel(resolved: target.resolved.coordinatorDigestInterval)
+            }
+            Text("While a task's worker waits on the child tasks it created, send it a summary of their activity after this long with no word from them, and say if one looks stuck. Off wakes it only for its children's results and updates.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            CoordinatorDigestIntervalControls(target: target)
+        }
+    }
+}
+
+/// "Resolved: 15 min" / "Resolved: off", styled like `ResolvedValueLabel`.
+struct CoordinatorDigestResolvedLabel: View {
+    let resolved: CoordinatorDigestInterval
+
+    var body: some View {
+        switch resolved {
+        case .off:
+            Text("Resolved: off").font(.caption.monospaced()).foregroundStyle(.secondary)
+        case .minutes(let minutes):
+            Text("Resolved: \(minutes) min").font(.caption.monospaced()).foregroundStyle(.green)
+        }
+    }
+}
+
+/// The segmented choice plus the minutes stepper, which is live only when the layer forces minutes.
+struct CoordinatorDigestIntervalControls: View {
+    let target: OrchestrationOverrideTarget
+
+    var body: some View {
+        let override = target.override.coordinatorDigestInterval
+        let forcedMinutes: Int? = if case .minutes(let minutes)? = override { minutes } else { nil }
+        HStack(spacing: 12) {
+            Picker("", selection: Binding(
+                get: { CoordinatorDigestOverrideChoice(override) },
+                set: { target.set(\.coordinatorDigestInterval, to: interval(for: $0)) }
+            )) {
+                ForEach(CoordinatorDigestOverrideChoice.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Stepper(value: Binding(
+                get: { forcedMinutes ?? startingMinutes },
+                set: { target.set(\.coordinatorDigestInterval, to: .minutes($0)) }
+            ), in: CoordinatorDigestInterval.allowedMinutes) {
+                Text("\(forcedMinutes ?? startingMinutes) min").monospacedDigit().frame(width: 64, alignment: .trailing)
+            }
+            .disabled(forcedMinutes == nil)
+        }
+    }
+
+    /// The minutes "Every…" starts from: what this layer resolves to now, or the shipped default
+    /// when that is off.
+    private var startingMinutes: Int {
+        if case .minutes(let minutes) = target.resolved.coordinatorDigestInterval { return minutes }
+        return CoordinatorDigestInterval.defaultMinutes
+    }
+
+    private func interval(for choice: CoordinatorDigestOverrideChoice) -> CoordinatorDigestInterval? {
+        switch choice {
+        case .inherit: return nil
+        case .off: return .off
+        case .every: return .minutes(startingMinutes)
         }
     }
 }

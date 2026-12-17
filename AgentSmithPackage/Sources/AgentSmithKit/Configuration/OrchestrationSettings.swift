@@ -73,6 +73,22 @@ public struct RetrievalSettings: Codable, Sendable, Equatable {
         self.beforeSecurityScoping = beforeSecurityScoping
         self.beforeSecurityToolReview = beforeSecurityToolReview
     }
+
+    /// Explicit decoding so a settings file written before a retrieval point existed still loads: a
+    /// missing point resolves to its documented shipped default (``OrchestrationSettings/builtIn``),
+    /// never a decode failure that would discard the whole file. Encoding stays synthesized.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let shipped = OrchestrationSettings.builtIn.retrieval
+        newTask = try container.decodeIfPresent(RetrievalToggle.self, forKey: .newTask) ?? shipped.newTask
+        userMessage = try container.decodeIfPresent(RetrievalToggle.self, forKey: .userMessage) ?? shipped.userMessage
+        beforeValidatorReview = try container.decodeIfPresent(RetrievalToggle.self, forKey: .beforeValidatorReview)
+            ?? shipped.beforeValidatorReview
+        beforeSecurityScoping = try container.decodeIfPresent(RetrievalToggle.self, forKey: .beforeSecurityScoping)
+            ?? shipped.beforeSecurityScoping
+        beforeSecurityToolReview = try container.decodeIfPresent(RetrievalToggle.self, forKey: .beforeSecurityToolReview)
+            ?? shipped.beforeSecurityToolReview
+    }
 }
 
 /// The sparse override of ``RetrievalSettings``. A `nil` point (or a point whose override is empty)
@@ -101,6 +117,17 @@ public struct RetrievalSettingsOverride: Codable, Sendable, Equatable {
     public var isEmpty: Bool {
         newTask.isEmpty && userMessage.isEmpty && beforeValidatorReview.isEmpty
             && beforeSecurityScoping.isEmpty && beforeSecurityToolReview.isEmpty
+    }
+
+    /// Explicit decoding: an override written before a retrieval point existed has no key for it,
+    /// and an absent point means INHERIT (an empty point override), never a decode failure.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        newTask = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .newTask) ?? .init()
+        userMessage = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .userMessage) ?? .init()
+        beforeValidatorReview = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeValidatorReview) ?? .init()
+        beforeSecurityScoping = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeSecurityScoping) ?? .init()
+        beforeSecurityToolReview = try container.decodeIfPresent(RetrievalToggleOverride.self, forKey: .beforeSecurityToolReview) ?? .init()
     }
 }
 
@@ -137,6 +164,63 @@ public enum RetrievalSource: String, Sendable, CaseIterable {
     case validatorReview = "validator-review"
     case securityScoping = "security-scoping"
     case securityToolReview = "security-tool-review"
+}
+
+// MARK: - Coordinator digest interval
+
+/// How often a coordinating worker parked on `wait_for_child_tasks` is sent a digest of its unfinished
+/// child tasks' activity (user decision 2026-12-11: "like Smith's digest, default every 15 minutes").
+///
+/// OFF is its own case rather than a nil or a zero: in an override `nil` already means "inherit", so
+/// OFF must be a value a layer can set. On disk it is the string `"off"` or a whole number of minutes.
+public enum CoordinatorDigestInterval: Sendable, Equatable, Codable {
+    /// No digest: a parked coordinator wakes only on its children's notes and updates.
+    case off
+    /// A digest after this many minutes without a wake (``allowedMinutes``).
+    case minutes(Int)
+
+    /// The shipped default interval.
+    public static let defaultMinutes = 15
+    /// The interval a layer may set. Below a minute the digest would be the polling it replaces;
+    /// above four hours a stuck child holds a worker slot for most of a working day unreported.
+    public static let allowedMinutes = 1...240
+    /// The on-disk spelling of ``off``.
+    static let offWireValue = "off"
+
+    /// The interval in seconds, or nil when OFF.
+    public var seconds: TimeInterval? {
+        switch self {
+        case .off: return nil
+        case .minutes(let minutes): return TimeInterval(minutes) * 60
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let minutes: Int
+        do {
+            minutes = try container.decode(Int.self)
+        } catch DecodingError.typeMismatch {
+            let word = try container.decode(String.self)
+            guard word == Self.offWireValue else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "coordinator digest interval must be a number of minutes or \"\(Self.offWireValue)\", not \"\(word)\"")
+            }
+            self = .off
+            return
+        }
+        guard Self.allowedMinutes.contains(minutes) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "coordinator digest interval \(minutes) is outside \(Self.allowedMinutes) minutes")
+        }
+        self = .minutes(minutes)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .off: try container.encode(Self.offWireValue)
+        case .minutes(let minutes): try container.encode(minutes)
+        }
+    }
 }
 
 // MARK: - Orchestration settings (the resolved value)
@@ -193,6 +277,13 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
     /// Review validator evidence-tool calls. OFF → as above, for the read-only evidence reads.
     public var reviewValidatorToolCalls: Bool
 
+    // Coordinator tasks
+
+    /// How often a coordinator parked on `wait_for_child_tasks` gets a child-activity digest. OFF →
+    /// the worker's digest check takes its disabled branch (logged once per wait) and the coordinator
+    /// wakes only on its children's notes and updates.
+    public var coordinatorDigestInterval: CoordinatorDigestInterval
+
     public init(
         autoRunNextTask: Bool,
         autoRunInterruptedTasks: Bool,
@@ -203,7 +294,8 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
         scopeToolSetOnTaskStart: Bool,
         reviewSmithToolCalls: Bool,
         reviewBrownToolCalls: Bool,
-        reviewValidatorToolCalls: Bool
+        reviewValidatorToolCalls: Bool,
+        coordinatorDigestInterval: CoordinatorDigestInterval
     ) {
         self.autoRunNextTask = autoRunNextTask
         self.autoRunInterruptedTasks = autoRunInterruptedTasks
@@ -215,6 +307,34 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
         self.reviewSmithToolCalls = reviewSmithToolCalls
         self.reviewBrownToolCalls = reviewBrownToolCalls
         self.reviewValidatorToolCalls = reviewValidatorToolCalls
+        self.coordinatorDigestInterval = coordinatorDigestInterval
+    }
+
+    /// Explicit decoding so a COMPLETE settings file (the shipped or downloaded defaults) written
+    /// before a field existed still loads: each missing field resolves to its documented shipped
+    /// default in ``builtIn``, never a decode failure that would discard the whole file. A present
+    /// but malformed field still throws. Encoding stays synthesized.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let shipped = Self.builtIn
+        autoRunNextTask = try container.decodeIfPresent(Bool.self, forKey: .autoRunNextTask) ?? shipped.autoRunNextTask
+        autoRunInterruptedTasks = try container.decodeIfPresent(Bool.self, forKey: .autoRunInterruptedTasks)
+            ?? shipped.autoRunInterruptedTasks
+        summarizeCompletedTasks = try container.decodeIfPresent(Bool.self, forKey: .summarizeCompletedTasks)
+            ?? shipped.summarizeCompletedTasks
+        summarizeForContextCompaction = try container.decodeIfPresent(Bool.self, forKey: .summarizeForContextCompaction)
+            ?? shipped.summarizeForContextCompaction
+        retrieval = try container.decodeIfPresent(RetrievalSettings.self, forKey: .retrieval) ?? shipped.retrieval
+        enableTaskCompletionValidators = try container.decodeIfPresent(Bool.self, forKey: .enableTaskCompletionValidators)
+            ?? shipped.enableTaskCompletionValidators
+        scopeToolSetOnTaskStart = try container.decodeIfPresent(Bool.self, forKey: .scopeToolSetOnTaskStart)
+            ?? shipped.scopeToolSetOnTaskStart
+        reviewSmithToolCalls = try container.decodeIfPresent(Bool.self, forKey: .reviewSmithToolCalls) ?? shipped.reviewSmithToolCalls
+        reviewBrownToolCalls = try container.decodeIfPresent(Bool.self, forKey: .reviewBrownToolCalls) ?? shipped.reviewBrownToolCalls
+        reviewValidatorToolCalls = try container.decodeIfPresent(Bool.self, forKey: .reviewValidatorToolCalls)
+            ?? shipped.reviewValidatorToolCalls
+        coordinatorDigestInterval = try container.decodeIfPresent(CoordinatorDigestInterval.self, forKey: .coordinatorDigestInterval)
+            ?? shipped.coordinatorDigestInterval
     }
 
     /// Whether the Security Agent reviews tool calls from `role`. Fail-closed: any role not carrying
@@ -233,7 +353,8 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
     /// their per-point historical defaults: new-task memory+task ON; user-message memory ON / task
     /// OFF; validator-review both OFF (memory OFF preserves validator determinism — its audit hash
     /// does not cover injected memories); security-scoping both OFF; security-tool-review memory ON /
-    /// task OFF. This is the ultimate fallback when no shipped/downloaded defaults file loads.
+    /// task OFF. The coordinator digest runs every ``CoordinatorDigestInterval/defaultMinutes``. This is
+    /// the ultimate fallback when no shipped/downloaded defaults file loads.
     public static let builtIn = OrchestrationSettings(
         autoRunNextTask: true,
         autoRunInterruptedTasks: true,
@@ -250,7 +371,8 @@ public struct OrchestrationSettings: Codable, Sendable, Equatable {
         scopeToolSetOnTaskStart: true,
         reviewSmithToolCalls: true,
         reviewBrownToolCalls: true,
-        reviewValidatorToolCalls: true
+        reviewValidatorToolCalls: true,
+        coordinatorDigestInterval: .minutes(CoordinatorDigestInterval.defaultMinutes)
     )
 }
 
@@ -270,6 +392,8 @@ public struct OrchestrationSettingsOverride: Codable, Sendable, Equatable {
     public var reviewSmithToolCalls: Bool?
     public var reviewBrownToolCalls: Bool?
     public var reviewValidatorToolCalls: Bool?
+    /// `nil` inherits; ``CoordinatorDigestInterval/off`` is an explicit OFF.
+    public var coordinatorDigestInterval: CoordinatorDigestInterval?
 
     public init(
         autoRunNextTask: Bool? = nil,
@@ -281,7 +405,8 @@ public struct OrchestrationSettingsOverride: Codable, Sendable, Equatable {
         scopeToolSetOnTaskStart: Bool? = nil,
         reviewSmithToolCalls: Bool? = nil,
         reviewBrownToolCalls: Bool? = nil,
-        reviewValidatorToolCalls: Bool? = nil
+        reviewValidatorToolCalls: Bool? = nil,
+        coordinatorDigestInterval: CoordinatorDigestInterval? = nil
     ) {
         self.autoRunNextTask = autoRunNextTask
         self.autoRunInterruptedTasks = autoRunInterruptedTasks
@@ -293,14 +418,36 @@ public struct OrchestrationSettingsOverride: Codable, Sendable, Equatable {
         self.reviewSmithToolCalls = reviewSmithToolCalls
         self.reviewBrownToolCalls = reviewBrownToolCalls
         self.reviewValidatorToolCalls = reviewValidatorToolCalls
+        self.coordinatorDigestInterval = coordinatorDigestInterval
     }
 
-    /// Whether nothing is overridden — every field inherits. An empty override should not be persisted.
+    /// Explicit decoding: an override written before a field existed has no key for it, and an
+    /// absent field means INHERIT (`nil`, or an empty retrieval override), never a decode failure.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        autoRunNextTask = try container.decodeIfPresent(Bool.self, forKey: .autoRunNextTask)
+        autoRunInterruptedTasks = try container.decodeIfPresent(Bool.self, forKey: .autoRunInterruptedTasks)
+        summarizeCompletedTasks = try container.decodeIfPresent(Bool.self, forKey: .summarizeCompletedTasks)
+        summarizeForContextCompaction = try container.decodeIfPresent(Bool.self, forKey: .summarizeForContextCompaction)
+        retrieval = try container.decodeIfPresent(RetrievalSettingsOverride.self, forKey: .retrieval) ?? .init()
+        enableTaskCompletionValidators = try container.decodeIfPresent(Bool.self, forKey: .enableTaskCompletionValidators)
+        scopeToolSetOnTaskStart = try container.decodeIfPresent(Bool.self, forKey: .scopeToolSetOnTaskStart)
+        reviewSmithToolCalls = try container.decodeIfPresent(Bool.self, forKey: .reviewSmithToolCalls)
+        reviewBrownToolCalls = try container.decodeIfPresent(Bool.self, forKey: .reviewBrownToolCalls)
+        reviewValidatorToolCalls = try container.decodeIfPresent(Bool.self, forKey: .reviewValidatorToolCalls)
+        coordinatorDigestInterval = try container.decodeIfPresent(CoordinatorDigestInterval.self, forKey: .coordinatorDigestInterval)
+    }
+
+    /// Whether nothing is overridden — every field inherits. An empty override should not be persisted
+    /// (the session sheet normalizes an empty one back to nil), so a field missing here is a setting
+    /// whose override is silently thrown away.
     public var isEmpty: Bool {
-        summarizeCompletedTasks == nil && summarizeForContextCompaction == nil
+        autoRunNextTask == nil && autoRunInterruptedTasks == nil
+            && summarizeCompletedTasks == nil && summarizeForContextCompaction == nil
             && retrieval.isEmpty && enableTaskCompletionValidators == nil
             && scopeToolSetOnTaskStart == nil && reviewSmithToolCalls == nil
             && reviewBrownToolCalls == nil && reviewValidatorToolCalls == nil
+            && coordinatorDigestInterval == nil
     }
 }
 
@@ -319,7 +466,8 @@ extension OrchestrationSettings {
             scopeToolSetOnTaskStart: override.scopeToolSetOnTaskStart ?? scopeToolSetOnTaskStart,
             reviewSmithToolCalls: override.reviewSmithToolCalls ?? reviewSmithToolCalls,
             reviewBrownToolCalls: override.reviewBrownToolCalls ?? reviewBrownToolCalls,
-            reviewValidatorToolCalls: override.reviewValidatorToolCalls ?? reviewValidatorToolCalls
+            reviewValidatorToolCalls: override.reviewValidatorToolCalls ?? reviewValidatorToolCalls,
+            coordinatorDigestInterval: override.coordinatorDigestInterval ?? coordinatorDigestInterval
         )
     }
 }

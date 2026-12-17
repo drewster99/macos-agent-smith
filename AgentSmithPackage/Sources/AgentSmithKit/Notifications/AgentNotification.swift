@@ -35,6 +35,10 @@ public enum TriggerSource: Sendable, Codable, Equatable {
     case taskLifecycle(taskID: UUID)
     /// One progress update a task's worker posted with `task_update` (`AgentTask.TaskUpdate.id`).
     case taskUpdate(taskID: UUID, updateID: UUID)
+    /// One child-activity digest for a coordinating worker parked on `wait_for_child_tasks`
+    /// (`CoordinatorDigestDelivery`): the coordinating task, the worker instance that parked, which
+    /// of that worker's parks, and which interval of that park.
+    case coordinatorDigest(taskID: UUID, agentInstanceID: UUID, parkGeneration: Int, window: Int)
     /// Forward-compat: a trigger written by a NEWER build decodes here rather than throwing.
     /// Sources are added freely, so an old build must tolerate an unrecognized trigger without
     /// bricking the decode of a whole persisted array — hence the custom `Codable` below, NOT the
@@ -51,12 +55,13 @@ public enum TriggerSource: Sendable, Codable, Equatable {
         case .taskWatch: return "taskwatch"
         case .taskLifecycle: return "tasklifecycle"
         case .taskUpdate: return "taskupdate"
+        case .coordinatorDigest: return "coordinatordigest"
         case .unknown: return "unknown"
         }
     }
 
-    private enum Kind: String, Codable { case timer, inboundMessageObserver, taskTransition, taskWatch, taskLifecycle, taskUpdate, unknown }
-    private enum CodingKeys: String, CodingKey { case kind, scheduleID, occurrence, taskID, statusRevision, watchID, watchOccurrence, updateID }
+    private enum Kind: String, Codable { case timer, inboundMessageObserver, taskTransition, taskWatch, taskLifecycle, taskUpdate, coordinatorDigest, unknown }
+    private enum CodingKeys: String, CodingKey { case kind, scheduleID, occurrence, taskID, statusRevision, watchID, watchOccurrence, updateID, agentInstanceID, parkGeneration, window }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -88,6 +93,13 @@ public enum TriggerSource: Sendable, Codable, Equatable {
                 taskID: try container.decode(UUID.self, forKey: .taskID),
                 updateID: try container.decode(UUID.self, forKey: .updateID)
             )
+        case .coordinatorDigest:
+            self = .coordinatorDigest(
+                taskID: try container.decode(UUID.self, forKey: .taskID),
+                agentInstanceID: try container.decode(UUID.self, forKey: .agentInstanceID),
+                parkGeneration: try container.decode(Int.self, forKey: .parkGeneration),
+                window: try container.decode(Int.self, forKey: .window)
+            )
         case .unknown:
             self = .unknown
         }
@@ -117,6 +129,12 @@ public enum TriggerSource: Sendable, Codable, Equatable {
             try container.encode(Kind.taskUpdate, forKey: .kind)
             try container.encode(taskID, forKey: .taskID)
             try container.encode(updateID, forKey: .updateID)
+        case .coordinatorDigest(let taskID, let agentInstanceID, let parkGeneration, let window):
+            try container.encode(Kind.coordinatorDigest, forKey: .kind)
+            try container.encode(taskID, forKey: .taskID)
+            try container.encode(agentInstanceID, forKey: .agentInstanceID)
+            try container.encode(parkGeneration, forKey: .parkGeneration)
+            try container.encode(window, forKey: .window)
         case .unknown:
             try container.encode(Kind.unknown, forKey: .kind)
         }
@@ -133,8 +151,9 @@ public enum Recipient: Sendable, Codable, Hashable {
     case smith
     /// Whichever worker (Brown) is running a task — a PULL recipient: its queue waits for the task's
     /// next worker when none is live. Today only a coordinator's notes about its child tasks
-    /// (`KnownNotificationType.coordinatorBriefing`) and its children's progress updates
-    /// (`KnownNotificationType.childTaskUpdate`).
+    /// (`KnownNotificationType.coordinatorBriefing`), its children's progress updates
+    /// (`KnownNotificationType.childTaskUpdate`) and its child-activity digests
+    /// (`KnownNotificationType.coordinatorDigest`).
     case taskWorker(taskID: UUID)
     /// An outward bridge (e.g. deliver back out to iMessage/Slack), named by target key.
     case external(String)

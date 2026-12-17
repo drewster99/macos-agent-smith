@@ -7,6 +7,9 @@ import Foundation
 /// gets no nudges; a note about one of its children (`KnownNotificationType.coordinatorBriefing`) or
 /// a child's update (`KnownNotificationType.childTaskUpdate`, decided 2026-12-11 — the same way Smith
 /// is woken by every update), drained from its broker queue, or any message handed to it wakes it.
+/// After `OrchestrationSettings.coordinatorDigestInterval` with none of those, a digest of its
+/// unfinished children's activity wakes it too (`CoordinatorDigestDelivery`), unless the setting is
+/// OFF or there is nothing new to report.
 ///
 /// Parking is the tool's declared effect (`ToolEffect.waitsForChildTasks`), so it happens only on
 /// success. With no child that can still finish on its own (`ChildTaskProgress.isWaitable`), the
@@ -18,8 +21,9 @@ struct WaitForChildTasksTool: AgentTool {
     let toolDescription = """
         Wait for your child tasks (created with `create_child_task`). You pause — no turns, no \
         tool calls — until a child completes, fails, stops to wait for review, or is paused or \
-        stopped, or a child posts a progress update; then you are woken with what happened. Call \
-        it again to keep waiting. Use it only when you have nothing else to do until a child finishes. If no child \
+        stopped, or a child posts a progress update; then you are woken with what happened. If a \
+        long time passes with no word from your children, you are also woken with a periodic digest \
+        of their activity (it says if one looks stuck). Call it again to keep waiting. Use it only when you have nothing else to do until a child finishes. If no child \
         can still finish on its own (all finished, or the rest paused, stopped or archived), it \
         does not wait and tells you where each one stands.
         """

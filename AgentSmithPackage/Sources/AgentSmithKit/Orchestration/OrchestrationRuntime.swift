@@ -11,7 +11,7 @@ private let providerConfigurationLogger = Logger(subsystem: "com.agentsmith", ca
 /// Cached date formatters for status/digest lines. `DateFormatter` is expensive to
 /// construct, so we build these once instead of per status fire. Safe to share: each is
 /// configured at init and never mutated afterward, so concurrent `string(from:)` is fine.
-private enum RuntimeDateFormatters {
+enum RuntimeDateFormatters {
     static let timestamp: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -1893,6 +1893,7 @@ public actor OrchestrationRuntime {
         await broker.registerHandler(type: KnownNotificationType.taskWatch.rawValue, TaskWatchNotificationHandler())
         await broker.registerHandler(type: KnownNotificationType.coordinatorBriefing.rawValue, CoordinatorBriefingNotificationHandler())
         await broker.registerHandler(type: KnownNotificationType.childTaskUpdate.rawValue, ChildTaskUpdateNotificationHandler())
+        await broker.registerHandler(type: KnownNotificationType.coordinatorDigest.rawValue, CoordinatorDigestNotificationHandler())
         // Every first-party type must have a handler before anything can fire: an unhandled type is
         // dropped on arrival, which would silently lose every notification of that type.
         let unhandled = await broker.typesMissingHandlers(KnownNotificationType.allCases.map(\.rawValue))
@@ -2492,7 +2493,8 @@ public actor OrchestrationRuntime {
 
     /// What Smith is owed for a note its coordinator will never read, by the note's type: an outcome
     /// briefing → Smith's own note when the coordinator's replaced it (`CoordinatorBriefingDelivery`);
-    /// a child's progress update → the update itself, rendered for Smith (`ChildTaskUpdateDelivery`).
+    /// a child's progress update → the update itself, rendered for Smith (`ChildTaskUpdateDelivery`);
+    /// a child-activity digest → nothing: it summarized a wait that is over, so it is discarded.
     /// Nil when Smith is owed nothing. Throws for a type a task worker's queue never holds, or a
     /// malformed note.
     static func smithCopy(ofUnreadCoordinatorNote notification: AgentNotification) throws -> AgentNotification? {
@@ -2504,6 +2506,8 @@ public actor OrchestrationRuntime {
             return try CoordinatorBriefingDelivery.smithFallback(rerouting: notification)
         case .childTaskUpdate:
             return try ChildTaskUpdateDelivery.smithReroute(of: notification)
+        case .coordinatorDigest:
+            return nil
         case .taskAction, .taskSummary, .reminder, .userMessage, .taskBriefing, .taskWatch:
             throw NotificationHandlerError("\(type.rawValue) is never queued for a task worker")
         }
@@ -3697,6 +3701,7 @@ public actor OrchestrationRuntime {
         // effect on their next re-scope without a session restart (mirrors the tool-policy push).
         for workerHandle in supervisor.handles(role: .brown) {
             await workerHandle.agent.setPreflightScopingActive(settings.scopeToolSetOnTaskStart)
+            await workerHandle.agent.setCoordinatorDigestInterval(settings.coordinatorDigestInterval)
         }
     }
 
@@ -4500,6 +4505,9 @@ public actor OrchestrationRuntime {
             },
             onActedOn: { [weak broker] ids in
                 await broker?.acknowledgeDeliveries(ids, for: .smith, leaseGeneration: leaseGeneration)
+            },
+            discardObsolete: { [weak broker] ids in
+                await broker?.dropLeased(ids, for: .smith, leaseGeneration: leaseGeneration, reason: "it was obsolete when Smith drained it")
             }
         )
         if let callCallback = onLLMCallRecorded {
@@ -6200,7 +6208,26 @@ public actor OrchestrationRuntime {
             { [weak broker] in await broker?.drainPendingDeliveries(for: recipient) ?? [] },
             onActedOn: { [weak broker] ids in
                 await broker?.acknowledgeDeliveries(ids, for: recipient, leaseGeneration: leaseGeneration)
+            },
+            discardObsolete: { [weak broker] ids in
+                await broker?.dropLeased(ids, for: recipient, leaseGeneration: leaseGeneration, reason: "the wait it summarized had ended when the worker drained it")
             }
+        )
+        // Any task can become a coordinator, so every worker gets the digest wiring; it does nothing
+        // until the worker parks on `wait_for_child_tasks`.
+        let coordinatorTaskID = task.id
+        await brownAgent.setCoordinatorDigest(
+            source: CoordinatorDigestSource(
+                assemble: { [weak self] request in
+                    guard let self else { return .notCoordinating }
+                    return await self.assembleCoordinatorDigest(request, coordinatorTaskID: coordinatorTaskID)
+                },
+                submit: { [weak self] notification in
+                    guard let self else { return false }
+                    return await self.submitCoordinatorDigest(notification, coordinatorTaskID: coordinatorTaskID)
+                }
+            ),
+            interval: orchestrationSettings.coordinatorDigestInterval
         )
         // A Brown worker just went live — refresh the concurrency meter's Brown count.
         refreshBrownWorkerActivityCount()
@@ -6222,6 +6249,9 @@ public actor OrchestrationRuntime {
                 await brownAgent.setUserToolOverrides(current.userToolOverrides ?? [:])
             }
         }
+        // The same for the coordinator digest interval: a settings push while this worker was being
+        // wired found no registered handle.
+        await brownAgent.setCoordinatorDigestInterval(orchestrationSettings.coordinatorDigestInterval)
         // Above capacity only through the overshoot rule (`admitsWorker`); say so, so a live count
         // over the limit is never unexplained. One over is the designed case; more means nested
         // coordination.
@@ -7214,102 +7244,72 @@ Message:
         // is NOT Smith's, so it must NOT suppress the activity digest for unrelated running workers.
         let activeTasks = await taskStore.allTasks().filter { $0.disposition == .active }
         if activeTasks.contains(where: { $0.status == .awaitingHelp }) { return nil }
-        return await Self.assembleBrownActivityDigest(channel: channel, since: since)
+        return await Self.assembleBrownActivityDigest(channel: channel, since: since, supervising: Self.tasksSmithSupervises(activeTasks))
     }
 
-    /// Builds Smith's periodic Brown-activity digest from channel history since `since`.
-    /// Returns nil when nothing meaningful has happened (so the digest wake is suppressed).
+    /// The tasks whose activity Smith's digest covers: every task whose notices go to Smith
+    /// (`CoordinatorTaskBriefing.route`). A coordinated child is its coordinator's to supervise —
+    /// its coordinator gets its own digest — until that coordinator stops coordinating.
+    static func tasksSmithSupervises(_ activeTasks: [AgentTask]) -> [AgentTask] {
+        let byID = Dictionary(activeTasks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return activeTasks.filter { task in
+            CoordinatorTaskBriefing.route(for: task, coordinator: task.coordinatorTaskID.flatMap { byID[$0] }) == .smith
+        }
+    }
+
+    /// Builds a parked coordinator's child-activity digest (`CoordinatorDigestDelivery`) for the
+    /// worker that asked. No side effects: the worker re-checks its park before submitting.
     ///
-    /// Iteration is bounded to messages in `[since, now]` via the channel's binary-search
-    /// `messages(since:)` lookup so this is cheap even when the channel holds the full
-    /// 10K-message backlog. Security Agent denial breadcrumbs are detected via the structured
-    /// `securityDisposition` metadata key (set by `SecurityEvaluator.postToChannel` on
-    /// ABORT messages) rather than by substring-matching the rendered content.
-    static func assembleBrownActivityDigest(channel: MessageChannel, since: Date) async -> String? {
-        let recent = await channel.messages(since: since)
-        guard !recent.isEmpty else { return nil }
-        // The post-scan `noBrownActivity` check below is the real suppression gate; this early
-        // return is just a cheap short-circuit for a genuinely empty window.
-
-        var taskUpdateCount = 0
-        var toolCallCount = 0
-        var toolBuckets: [String: Int] = [:]
-        var lastUpdate: String?
-        var lastUpdateAt: Date?
-        var securityAgentDenials = 0
-        var lastDenial: String?
-        var msgFromBrownToSmith: [(Date, String)] = []
-
-        for msg in recent {
-            // Brown public/tool messages — count tool calls once per request (not also per output).
-            if case .agent(let role) = msg.sender, role == .brown {
-                if msg.kind == .toolRequest {
-                    toolCallCount += 1
-                    if let name = msg.toolName {
-                        toolBuckets[name, default: 0] += 1
-                    }
-                } else if msg.toolName != nil {
-                    // tool_output — already accounted for via tool_request, skip.
-                } else if let kind = msg.kind {
-                    // A coordinated child's update goes to its coordinator, not Smith; the row is
-                    // for the user (`isTranscriptOnly`), so the digest does not relay it either.
-                    if kind == .taskUpdate, !msg.isTranscriptOnly {
-                        taskUpdateCount += 1
-                        lastUpdate = msg.content
-                        lastUpdateAt = msg.timestamp
-                    } else if kind == .taskComplete {
-                        msgFromBrownToSmith.append((msg.timestamp, "task_complete: " + String(msg.content.prefix(120))))
-                    }
-                } else if msg.recipientID != nil {
-                    // Private Brown→Smith messages (other than the structured kinds above).
-                    msgFromBrownToSmith.append((msg.timestamp, String(msg.content.prefix(120))))
-                }
+    /// The disabled branch is checked first, against the runtime's own resolved settings. Covers the
+    /// coordinator's UNFINISHED children only (not finished, still in the active list); a child whose
+    /// worker is parked on its own children, or sleeping on a model provider, is reported as waiting,
+    /// not as possibly stuck.
+    func assembleCoordinatorDigest(_ request: CoordinatorDigestRequest, coordinatorTaskID: UUID) async -> CoordinatorDigestAssembly {
+        guard orchestrationSettings.coordinatorDigestInterval != .off else { return .disabled }
+        guard let coordinator = await taskStore.task(id: coordinatorTaskID), coordinator.isCoordinatingChildren,
+              liveWorkerID(for: coordinator) == request.agentInstanceID else { return .notCoordinating }
+        let children = await taskStore.childTasks(ofCoordinator: coordinatorTaskID)
+            .filter { !$0.status.isTerminal && $0.disposition == .active }
+            .sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+        guard !children.isEmpty else { return .nothingNew(silentTasksReported: []) }
+        let waitingCoordinatorAgents = waitingCoordinatorTaskIDByAgentID
+        let providerWaitTaskIDs = Set(providerWaitBoard.waits.compactMap(\.holder.taskID))
+        let subjects = children.map { child -> BrownActivityDigestSubject in
+            let worker = liveWorkerID(for: child)
+            let wait: BrownActivityWait?
+            if let worker, waitingCoordinatorAgents[worker] == child.id {
+                wait = .onChildTasks
+            } else if providerWaitTaskIDs.contains(child.id) {
+                wait = .onModelProvider
+            } else {
+                wait = nil
             }
-            // Security Agent denial breadcrumbs: structured metadata key set by
-            // `AgentActor.postSecurityReviewToChannel` ("denied") and `SecurityEvaluator`
-            // ("abort"). Substring-matching the content was unreliable — Smith log lines
-            // often quote denial reasons and would have been counted as denials themselves.
-            if case .string(let dispo) = msg.metadata?["securityDisposition"],
-               dispo == "abort" || dispo == "denied" {
-                securityAgentDenials += 1
-                lastDenial = msg.content
-            }
+            return BrownActivityDigestSubject(task: child, wait: wait)
         }
-
-        // Honor this function's contract ("returns nil when nothing meaningful has happened").
-        // The raw window is frequently non-empty purely because Smith's own idle "No action
-        // needed" posts land on the channel — so keying suppression off `recent.isEmpty` alone
-        // let a phantom "Brown made 0 tool calls — likely stuck" digest fire every cycle, which
-        // woke Smith into a self-sustaining text-only loop. Suppress on the absence of actual
-        // Brown activity instead.
-        let noBrownActivity = toolCallCount == 0 && taskUpdateCount == 0
-            && securityAgentDenials == 0 && msgFromBrownToSmith.isEmpty
-        guard !noBrownActivity else { return nil }
-
-        var lines: [String] = []
-        lines.append("- Brown made \(toolCallCount) tool call(s) and sent \(taskUpdateCount) task_update(s).")
-        if !toolBuckets.isEmpty {
-            let topTools = toolBuckets.sorted { $0.value > $1.value }.prefix(5)
-                .map { "\($0.key)×\($0.value)" }
-                .joined(separator: ", ")
-            lines.append("- Top tools: \(topTools)")
-        }
-        if let lastUpdate, let lastUpdateAt {
-            let formatter = RuntimeDateFormatters.clock
-            let preview = lastUpdate.replacingOccurrences(of: "\n", with: " ")
-            let trimmed = preview.count > 200 ? String(preview.prefix(200)) + "…" : preview
-            lines.append("- Last task_update at \(formatter.string(from: lastUpdateAt)): \(trimmed)")
-        } else {
-            lines.append("- No task_update from Brown in this window — likely deep in tool work or stuck.")
-        }
-        if securityAgentDenials > 0 {
-            lines.append("- Security Agent denied \(securityAgentDenials) call(s). Latest reason snippet: \((lastDenial ?? "").prefix(160))")
-        }
-        for (_, text) in msgFromBrownToSmith.prefix(3) {
-            lines.append("- Brown→Smith: \(text)")
-        }
-        return lines.joined(separator: "\n")
+        let digest = Self.buildBrownActivityDigest(
+            messages: await channel.allMessages(),
+            since: request.since,
+            now: request.now,
+            subjects: subjects,
+            audience: .coordinator(silentTasksAlreadyReported: request.silentTasksAlreadyReported)
+        )
+        guard let text = digest.text else { return .nothingNew(silentTasksReported: digest.silentTasksReported) }
+        return .ready(
+            CoordinatorDigestDelivery.notification(for: request, coordinatorTaskID: coordinatorTaskID, digest: text, now: request.now),
+            silentTasksReported: digest.silentTasksReported
+        )
     }
+
+    /// Submits a built coordinator digest, unless the task stopped coordinating meanwhile; if it stops
+    /// while the submit is in flight, the queue cleanup runs again and discards it. Returns whether
+    /// the broker owns it durably (true when nothing needed submitting).
+    func submitCoordinatorDigest(_ notification: AgentNotification, coordinatorTaskID: UUID) async -> Bool {
+        guard await taskStore.task(id: coordinatorTaskID)?.isCoordinatingChildren == true else { return true }
+        let owned = await ensureNotificationBroker().submit(notification)
+        await rerouteIfCoordinatorEndedDuringEnqueue(coordinatorTaskID)
+        return owned
+    }
+
 }
 
 

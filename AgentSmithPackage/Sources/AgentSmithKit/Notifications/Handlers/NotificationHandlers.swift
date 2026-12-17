@@ -192,3 +192,13 @@ public struct ChildTaskUpdateNotificationHandler: NotificationHandler {
         .deliver(try ChildTaskUpdateDelivery.renderedText(for: notification))
     }
 }
+
+/// Handles `coordinator_digest` notifications — a periodic summary of a coordinator's unfinished child
+/// tasks (`CoordinatorDigestDelivery`), framed for the coordinating worker.
+public struct CoordinatorDigestNotificationHandler: NotificationHandler {
+    public init() {}
+
+    public func handle(_ notification: AgentNotification, runtime: any NotificationRuntime) async throws -> HandlerOutcome {
+        .deliver(try CoordinatorDigestDelivery.renderedText(for: notification))
+    }
+}

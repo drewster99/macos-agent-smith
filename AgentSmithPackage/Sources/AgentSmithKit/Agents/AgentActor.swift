@@ -445,6 +445,20 @@ public actor AgentActor {
     private var onNotificationsActedOn: (@Sendable ([NotificationID]) async -> Void)?
     /// Drained notifications not yet reported through `onNotificationsActedOn`.
     private var notificationsAwaitingAcknowledgement: [NotificationID] = []
+    /// Told which drained notifications were obsolete on arrival (a coordinator digest for a park that
+    /// has ended), so the broker settles them as withdrawn instead of waiting for an acknowledgement
+    /// that means "acted on". Nil in agents/tests without a broker.
+    private var discardObsoleteNotifications: (@Sendable ([NotificationID]) async -> Void)?
+
+    /// Task workers only: the runtime's side of the coordinator child-activity digest, and the
+    /// resolved interval it runs on (pushed at spawn and on every settings change). Nil when not wired
+    /// (agents built outside the runtime, Smith).
+    private var coordinatorDigest: (source: CoordinatorDigestSource, interval: CoordinatorDigestInterval)?
+    /// The coordinator digest's park generation and window. Written only by the run loop.
+    private var coordinatorDigestClock = CoordinatorDigestClock()
+    /// Children an earlier digest reported as possibly stuck, so they are not reported again until
+    /// they show activity (`BrownActivityDigestAudience.coordinator`).
+    private var silentChildTasksReported: Set<UUID> = []
 
     private var maxToolCallsPerIteration: Int
     /// Maximum concurrent Security Agent evaluations for ONE agent's tool batch, enforced as a
@@ -932,10 +946,24 @@ public actor AgentActor {
     /// task worker's). Once set, the run loop drains queued notifications each iteration.
     public func setDrainNotifications(
         _ handler: @escaping @Sendable () async -> [QueuedDelivery],
-        onActedOn: @escaping @Sendable ([NotificationID]) async -> Void
+        onActedOn: @escaping @Sendable ([NotificationID]) async -> Void,
+        discardObsolete: @escaping @Sendable ([NotificationID]) async -> Void
     ) {
         drainNotifications = handler
         onNotificationsActedOn = onActedOn
+        discardObsoleteNotifications = discardObsolete
+    }
+
+    /// Task workers: wires the coordinator child-activity digest (see `checkCoordinatorDigest`).
+    public func setCoordinatorDigest(source: CoordinatorDigestSource, interval: CoordinatorDigestInterval) {
+        coordinatorDigest = (source, interval)
+    }
+
+    /// Task workers: the resolved coordinator digest interval changed (Orchestration setting). Takes
+    /// effect at the next run-loop check, measured from the current window's start.
+    public func setCoordinatorDigestInterval(_ interval: CoordinatorDigestInterval) {
+        coordinatorDigest?.interval = interval
+        interruptIdleSleep()
     }
 
     /// Wakes the agent from an idle sleep so it can drain freshly-queued notifications immediately
@@ -1074,6 +1102,8 @@ public actor AgentActor {
         onContextChanged = nil
         smithDigestProvider = nil
         drainNotifications = nil
+        discardObsoleteNotifications = nil
+        coordinatorDigest = nil
     }
 
     /// Resets the conversation to `[system prompt]` plus an optional orientation turn —
@@ -1749,6 +1779,7 @@ public actor AgentActor {
             await publishWaitingOnChildTasksIfChanged()
             checkBrownSilenceNudge()
             await checkSmithDigest()
+            await checkCoordinatorDigest()
             await pruneHistoryIfNeeded()
 
             guard hasUnprocessedInput else {
@@ -2840,6 +2871,7 @@ public actor AgentActor {
                     await AgentActor.postSecurityReviewToChannel(
                         disposition: disposition, callID: entry.call.id,
                         agentInstanceID: agentInstanceID, reviewedRole: role,
+                        taskID: currentTask?.id,
                         post: { await ctx.post($0) }
                     )
 
@@ -2864,7 +2896,7 @@ public actor AgentActor {
                         await AgentActor.postToolOutputToChannel(
                             result: result, succeeded: outcome.succeeded, call: entry.call,
                             role: role, context: ctx,
-                            taskTitle: taskTitleForChannel, executionMs: executionMs
+                            taskTitle: taskTitleForChannel, taskID: currentTask?.id, executionMs: executionMs
                         )
                     } else {
                         if let taskID = currentTask?.id {
@@ -3095,6 +3127,7 @@ public actor AgentActor {
         // `wait_for_child_tasks`: park until a child's outcome arrives. The task stays running.
         if startedWaitingForChildTasks {
             park = .awaitingChildTasks
+            coordinatorDigestClock.beginPark(at: Date())
             await publishWaitingOnChildTasksIfChanged()
             hasUnprocessedInput = false
             return
@@ -3195,7 +3228,7 @@ public actor AgentActor {
             // lifecycle-tool bypass was closed for.
             await Self.postSecurityReviewToChannel(
                 disposition: unconfigured, callID: call.id, agentInstanceID: id,
-                reviewedRole: configuration.role, post: { await toolContext.post($0) }
+                reviewedRole: configuration.role, taskID: currentTask?.id, post: { await toolContext.post($0) }
             )
             // Feed the failure-streak breaker, as every other blocked path does. Without this the
             // one state in which EVERY call is blocked was also the one state in which no streak
@@ -3241,7 +3274,7 @@ public actor AgentActor {
         // Post approval/denial status.
         await Self.postSecurityReviewToChannel(
             disposition: disposition, callID: call.id, agentInstanceID: id,
-            reviewedRole: configuration.role, post: { await toolContext.post($0) }
+            reviewedRole: configuration.role, taskID: currentTask?.id, post: { await toolContext.post($0) }
         )
 
         if disposition.approved {
@@ -3249,7 +3282,7 @@ public actor AgentActor {
             await Self.postToolOutputToChannel(
                 result: outcome.result, succeeded: outcome.succeeded, call: call,
                 role: configuration.role, context: toolContext,
-                taskTitle: channelTaskTitle, executionMs: outcome.executionMs
+                taskTitle: channelTaskTitle, taskID: currentTask?.id, executionMs: outcome.executionMs
             )
             return (outcome.result, outcome.succeeded)
         } else {
@@ -3657,10 +3690,13 @@ public actor AgentActor {
         if let channelTaskTitle {
             metadata["senderTaskTitle"] = .string(channelTaskTitle)
         }
+        // Stamped from the task snapshot the call was made under, not re-looked-up at post time: a
+        // digest attributes activity by this stamp (`buildBrownActivityDigest`).
         await toolContext.post(ChannelMessage(
             sender: .agent(configuration.role),
             content: Self.conciseToolCallSummary(name: call.name, arguments: call.arguments),
-            metadata: metadata
+            metadata: metadata,
+            taskID: task?.id
         ))
     }
 
@@ -3740,7 +3776,9 @@ public actor AgentActor {
     ///
     /// The channel message stores only the display-truncated version of the output to avoid
     /// bloating the SwiftUI view layer with megabytes of data (e.g., binary blobs from osascript).
-    static func postToolOutputToChannel(result: String, succeeded: Bool, call: LLMToolCall, role: AgentRole, context: ToolContext, taskTitle: String? = nil, executionMs: Int? = nil) async {
+    /// `taskID` is the task the call was made under, from the caller's snapshot; nil lets the
+    /// context's post look it up (agents with no task).
+    static func postToolOutputToChannel(result: String, succeeded: Bool, call: LLMToolCall, role: AgentRole, context: ToolContext, taskTitle: String? = nil, taskID: UUID? = nil, executionMs: Int? = nil) async {
         await postToolOutputToChannel(
             result: result,
             succeeded: succeeded,
@@ -3748,6 +3786,7 @@ public actor AgentActor {
             sender: .agent(role),
             post: { await context.post($0) },
             taskTitle: taskTitle,
+            taskID: taskID,
             executionMs: executionMs,
             agentInstanceID: context.agentID
         )
@@ -4001,6 +4040,12 @@ public actor AgentActor {
             let untilDigest = max(0, Self.smithDigestIntervalSeconds - Date().timeIntervalSince(last))
             duration = min(duration, untilDigest)
         }
+        // A coordinator parked on its children must wake when its digest is due, not at its poll
+        // interval (which can be an hour).
+        if park == .awaitingChildTasks, let seconds = coordinatorDigest?.interval.seconds,
+           let windowStart = coordinatorDigestClock.windowStart {
+            duration = min(duration, max(0, seconds - Date().timeIntervalSince(windowStart)))
+        }
         duration = max(0.1, duration)
 
         let task = Task<Void, Never> {
@@ -4038,7 +4083,18 @@ public actor AgentActor {
         guard let drainNotifications else { return }
         let isWorker = configuration.role == .brown
         if isWorker, !Self.workerTakesQueuedNotifications(hasCompletedLLMTurn: hasCompletedLLMTurn, park: park) { return }
-        let deliveries = await drainNotifications()
+        let drained = await drainNotifications()
+        guard !drained.isEmpty else { return }
+        // An obsolete digest is dropped before anything else: it is not input, so it must not set
+        // `hasUnprocessedInput`, end the park, or reach the history. `park` and the clock are written
+        // only by this run loop, so the classification cannot go stale across the awaits below.
+        let (deliveries, obsolete) = Self.separatingObsoleteDigests(
+            drained, agentInstanceID: id,
+            currentParkGeneration: park == .awaitingChildTasks ? coordinatorDigestClock.parkGeneration : nil
+        )
+        if !obsolete.isEmpty, let discardObsoleteNotifications {
+            await discardObsoleteNotifications(obsolete)
+        }
         guard !deliveries.isEmpty else { return }
         var notes: [NotificationTurnNote] = []
         for delivery in deliveries {
@@ -4066,6 +4122,40 @@ public actor AgentActor {
             }
         }
         pushLiveContext()
+    }
+
+    /// Splits drained notifications into the live ones and obsolete coordinator digests. A digest is
+    /// live only for the park it was produced for — this worker instance, parked on its child tasks
+    /// (`currentParkGeneration` non-nil) in that same park. A digest whose stamp cannot be read is
+    /// dropped too: it cannot be matched to a park, and the handler validated it before queuing, so
+    /// that is a bug, reported here.
+    static func separatingObsoleteDigests(
+        _ drained: [QueuedDelivery],
+        agentInstanceID: UUID,
+        currentParkGeneration: Int?
+    ) -> (live: [QueuedDelivery], obsolete: [NotificationID]) {
+        var live: [QueuedDelivery] = []
+        var obsolete: [NotificationID] = []
+        for delivery in drained {
+            let stamp: CoordinatorDigestDelivery.ParkStamp?
+            do {
+                stamp = try CoordinatorDigestDelivery.parkStamp(of: delivery.notification)
+            } catch {
+                agentLogger.fault("Drained coordinator digest \(delivery.notification.id.description, privacy: .public) has an unreadable park stamp: \(String(describing: error), privacy: .public)")
+                obsolete.append(delivery.notification.id)
+                continue
+            }
+            guard let stamp else {
+                live.append(delivery)
+                continue
+            }
+            if stamp.agentInstanceID == agentInstanceID, stamp.parkGeneration == currentParkGeneration {
+                live.append(delivery)
+            } else {
+                obsolete.append(delivery.notification.id)
+            }
+        }
+        return (live, obsolete)
     }
 
     /// One drained note with the attachments its payload names, resolved for assembly.
@@ -4180,6 +4270,57 @@ public actor AgentActor {
             """))
         hasUnprocessedInput = true
         pushLiveContext()
+    }
+
+    /// Task workers parked on `wait_for_child_tasks`: when the coordinator digest is due, asks the
+    /// runtime for a digest of the unfinished children's activity since the window began and submits
+    /// it through the broker, which nudges this worker to drain it. Nothing new → no digest, no wake.
+    /// OFF → the disabled branch, logged once per wait.
+    ///
+    /// The park is re-validated after the runtime's async work: the digest is for the park that asked
+    /// for it, and a digest that is still queued when that park ends is dropped at consumption
+    /// (`separatingObsoleteDigests`). The window advances whatever the outcome, so an empty window is
+    /// not re-scanned and the next digest is a full interval later.
+    private func checkCoordinatorDigest() async {
+        guard configuration.role == .brown, park == .awaitingChildTasks, let wiring = coordinatorDigest else { return }
+        let now = Date()
+        switch coordinatorDigestClock.decide(now: now, interval: wiring.interval) {
+        case .notParked, .notDue:
+            return
+        case .disabled(let firstForThisPark):
+            if firstForThisPark {
+                Self.agentLogger.info("Coordinator digest is OFF (Orchestration setting): agent \(self.id.uuidString.prefix(8), privacy: .public) waits on its child tasks without one.")
+            }
+            return
+        case .due(let since):
+            let request = CoordinatorDigestRequest(
+                agentInstanceID: id,
+                parkGeneration: coordinatorDigestClock.parkGeneration,
+                window: coordinatorDigestClock.window,
+                since: since,
+                now: now,
+                silentTasksAlreadyReported: silentChildTasksReported
+            )
+            let assembly = await wiring.source.assemble(request)
+            // Re-validate after the suspension: the digest is only for the park that asked.
+            guard isRunning, park == .awaitingChildTasks,
+                  coordinatorDigestClock.parkGeneration == request.parkGeneration else { return }
+            coordinatorDigestClock.advanceWindow(to: now)
+            switch assembly {
+            case .disabled:
+                Self.agentLogger.info("Coordinator digest is OFF (Orchestration setting): no digest for agent \(self.id.uuidString.prefix(8), privacy: .public).")
+            case .notCoordinating:
+                return
+            case .nothingNew(let silent):
+                silentChildTasksReported = silent
+            case .ready(let notification, let silent):
+                silentChildTasksReported = silent
+                if await !wiring.source.submit(notification) {
+                    // Still queued in memory for this launch; the broker reports the failed save.
+                    Self.agentLogger.error("Coordinator digest \(notification.id.description, privacy: .public) is queued but not yet saved.")
+                }
+            }
+        }
     }
 
     /// Notifies the UI layer that the conversation history has changed.

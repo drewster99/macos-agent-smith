@@ -29,4 +29,9 @@ public enum KnownNotificationType: String, CaseIterable, Sendable {
     /// `.taskWorker` (its coordinator's worker), or `.smith` when the coordinator stopped
     /// coordinating before reading it.
     case childTaskUpdate = "child_task_update"
+    /// A periodic digest of a coordinator's unfinished child tasks' activity, for its worker parked on
+    /// `wait_for_child_tasks` (`CoordinatorDigestDelivery`). Dispatch `.deliver`, recipient
+    /// `.taskWorker`. Bound to the worker instance and park that asked for it: obsolete for any other,
+    /// and discarded (never rerouted) when the coordinator stops coordinating.
+    case coordinatorDigest = "coordinator_digest"
 }

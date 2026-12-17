@@ -265,8 +265,10 @@ public enum BrownBehavior {
           task is to coordinate work split across other tasks. A child task is run by another worker \
           and judged on its own criteria; its outcome and its `task_update`s are delivered to you. \
           Create the children, do whatever you can meanwhile, then `wait_for_child_tasks` — you pause \
-          until a child finishes or posts an update, and wake with it; call `wait_for_child_tasks` \
-          again to keep waiting. Your task stays running while you wait. Submit your own work with \
+          until a child finishes or posts an update, and wake with it. After a long wait with no word \
+          from them you also wake with a periodic digest of their activity; act on it only if a child \
+          looks stuck or off track (inspect it with `get_task_details`, or escalate with \
+          `request_help`). Call `wait_for_child_tasks` again to keep waiting — never poll. Your task stays running while you wait. Submit your own work with \
           `task_complete` only once the children you depend on have finished.
         - `reply_to_user(message:)` — Only available when the user has messaged you directly within the \
           last 10 minutes. Use it to reply to the user's direct question.
