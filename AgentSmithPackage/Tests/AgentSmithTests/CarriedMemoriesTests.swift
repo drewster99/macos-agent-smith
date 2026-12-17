@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import SwiftLLMKit
 @testable import AgentSmithKit
 
 /// The carried-memory table (`CarriedMemories`): memory blocks ride on a COPY of the history at
@@ -196,6 +197,29 @@ struct CarriedMemoriesTests {
         #expect(table.anchor(of: .memory(ids[10])) != nil)
     }
 
+    /// Protects: pinned briefing entries do not count toward the cap, so a task's six pins leave all
+    /// nine slots for hits, and eviction still takes the oldest unpinned hit.
+    /// Fails if: pins count toward the cap (a failed call's error hits would evict its own call hits
+    /// before any request carried them).
+    @Test("pinned entries do not count toward the cap")
+    func pinnedEntriesDoNotCountTowardCap() {
+        var table = CarriedMemories()
+        let pinnedIDs = (0..<6).map { _ in UUID() }
+        table.record(pinnedIDs.enumerated().map { Self.memory("pin\($0.offset)", id: $0.element) },
+                     anchoredAt: Self.anchor(1), framing: .workerTaskBriefing, pinned: true)
+        let hitIDs = (0..<10).map { _ in UUID() }
+        for (offset, id) in hitIDs.prefix(9).enumerated() {
+            table.record([Self.memory("hit\(offset)", id: id)], anchoredAt: Self.anchor(3), framing: .workerToolResult, pinned: false)
+        }
+        #expect(table.count == 6 + CarriedMemories.carriedMemoryMaximumCount)
+
+        table.record([Self.memory("hit9", id: hitIDs[9])], anchoredAt: Self.anchor(5), framing: .workerToolResult, pinned: false)
+        #expect(table.count == 6 + CarriedMemories.carriedMemoryMaximumCount)
+        #expect(table.anchor(of: .memory(hitIDs[0])) == nil)
+        #expect(table.anchor(of: .memory(hitIDs[9])) != nil)
+        #expect(pinnedIDs.allSatisfy { table.anchor(of: .memory($0)) == Self.anchor(1) })
+    }
+
     /// Protects: a re-hit refreshes an entry's age for eviction, so it is not the oldest any more.
     /// Fails if: eviction orders by first hit instead of last hit.
     @Test("a re-hit entry is not evicted ahead of entries hit after its first hit")
@@ -340,7 +364,7 @@ struct CarriedMemoriesTests {
         #expect(request.messages[4].continuation?.anthropicThinkingBlocks != nil)
     }
 
-    /// Protects: the endpoint mapping mirrors SwiftLLMKit's `block_binding` host check.
+    /// Protects: the mapping follows SwiftLLMKit's `block_binding` decision.
     /// Fails if: a third-party Anthropic-compatible endpoint is treated as dropping blocks itself.
     @Test("only Anthropic's own API drops invalidated thinking itself", arguments: [
         ("https://api.anthropic.com", true),
@@ -349,8 +373,8 @@ struct CarriedMemoriesTests {
         ("http://localhost:4000", false)
     ])
     func endpointMapping(endpoint: String, drops: Bool) throws {
-        let url = try #require(URL(string: endpoint))
-        #expect((PreservedThinkingReplay(endpoint: url) == .endpointDropsInvalidatedBlocks) == drops)
+        let provider = ModelProvider(id: "p", name: "p", apiType: .anthropic, endpoint: try #require(URL(string: endpoint)))
+        #expect((PreservedThinkingReplay(provider: provider) == .endpointDropsInvalidatedBlocks) == drops)
     }
 
     // MARK: Context accounting

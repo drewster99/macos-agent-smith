@@ -104,6 +104,24 @@ struct ChildTaskUpdateRoutingTests {
         #expect(await store.task(id: task.id)?.pendingUpdateDeliveries.isEmpty == true)
     }
 
+    /// Protects: a blank update is refused before anything is recorded or posted, on both routes.
+    /// Fails if: it is recorded and reported as sent while the coordinator's delivery refuses it later.
+    @Test("a blank task_update is refused and nothing is recorded", arguments: [false, true])
+    func blankUpdateRefused(coordinated: Bool) async throws {
+        let store = TaskStore()
+        let top = await store.addTask(title: "Top", description: "d")
+        let task = coordinated ? try await createChild(store, coordinator: top.id) : top
+        let (context, channel, _) = makeToolContext(store: store, assignedTo: task.id)
+        await store.assignAgent(taskID: task.id, agentID: context.agentID)
+
+        await #expect(throws: ToolCallError.self) {
+            _ = try await TaskUpdateTool().execute(arguments: ["message": .string(" \n ")], context: context)
+        }
+        #expect(await store.task(id: task.id)?.updates.isEmpty == true)
+        #expect(await store.task(id: task.id)?.pendingUpdateDeliveries.isEmpty == true)
+        #expect(await channel.allMessages().isEmpty)
+    }
+
     @Test("task_update on a coordinated child posts one transcript-only row, nothing to Smith, and names the recipient")
     func toolCoordinatedChild() async throws {
         let store = TaskStore()

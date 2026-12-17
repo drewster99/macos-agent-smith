@@ -16,7 +16,8 @@ import Foundation
 /// call fails and says where each child stands — a worker must never park waiting for an outcome
 /// that already happened, or on a child that won't move.
 struct WaitForChildTasksTool: AgentTool {
-    let name = "wait_for_child_tasks"
+    static let toolName = "wait_for_child_tasks"
+    let name = Self.toolName
     var successEffects: Set<ToolEffect> { [.waitsForChildTasks] }
     let toolDescription = """
         Wait for your child tasks (created with `create_child_task`). You pause — no turns, no \

@@ -356,8 +356,10 @@ the same calls.
   - A memory that does not hit again stays on its anchor and recedes into history as the conversation moves on.
   - It is dropped after `carriedMemoryMaximumTurns` turns (10) since its last hit, or on a history rewrite.
     Either way it can come back on a later hit. A "turn" is one LLM request by that agent.
-  - At most `carriedMemoryMaximumCount` memories (9) are carried at once; past that, the one with the oldest
-    last hit is dropped first.
+  - At most `carriedMemoryMaximumCount` unpinned memories (9) are carried at once; past that, the one with the
+    oldest last hit is dropped first. Pinned briefing memories (up to 6) do not count toward the cap
+    (decided in the post-implementation recheck: counting them left 3 slots, so a failed call's error hits
+    evicted its own call hits before any request carried them).
   - Context accounting: see "Context accounting (#15)" below — net change only.
   - The transcript's tool-output row is unchanged except for typed metadata carrying the memory IDs.
   - The block is appended to the anchor's `.toolResult(content:)` text in the request copy, so every provider

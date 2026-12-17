@@ -6,7 +6,8 @@ struct ReplyToUserTool: AgentTool {
     /// Same parking rule as `message_user`.
     public var successEffects: Set<ToolEffect> { [.deliveredMessage] }
 
-    let name = "reply_to_user"
+    static let toolName = "reply_to_user"
+    let name = Self.toolName
     let toolDescription = """
         Send a private reply to the user. Only available when the user has messaged you directly \
         within the last 10 minutes. Optionally attach files via `attachment_ids` (existing UUIDs) \

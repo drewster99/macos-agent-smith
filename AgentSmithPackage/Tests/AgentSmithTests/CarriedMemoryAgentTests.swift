@@ -27,7 +27,11 @@ struct CarriedMemoryAgentTests {
 
     /// A Smith whose retrieval (a design seam: `ToolContext.retrieveContext`) returns the stored memory
     /// for any message mentioning `hitWord`, and nothing otherwise.
-    private static func makeSmith(provider: any LLMProvider) async -> Harness {
+    private static func makeSmith(
+        provider: any LLMProvider,
+        memoryText: String = memoryText,
+        llmConfig: ModelConfiguration = llmConfig(modelID: "model-a")
+    ) async -> Harness {
         let channel = MessageChannel()
         let memoryStore = MemoryStore(engine: sharedEngine)
         let memory = MemoryEntry(content: memoryText, embedding: [1, 0], source: .user, tags: ["infra"])
@@ -60,7 +64,7 @@ struct CarriedMemoryAgentTests {
             id: agentID,
             configuration: AgentConfiguration(
                 role: .smith,
-                llmConfig: llmConfig(modelID: "model-a"),
+                llmConfig: llmConfig,
                 systemPrompt: "test-system",
                 pollInterval: 0.2,
                 messageDebounceInterval: 0
@@ -216,5 +220,34 @@ struct CarriedMemoryAgentTests {
         await harness.agent.stop()
 
         #expect(Self.occurrences(of: Self.memoryText, in: provider.receivedRequests[1]) == 0)
+    }
+
+    /// Protects: the prune check counts the block Smith carries AFTER the iteration's first prune (the
+    /// block alone can push the request over the threshold), and a sliding-window prune keeps the block
+    /// on the final user message it kept.
+    /// Fails if: the request goes out unpruned (the carry is not re-checked), or the prune drops the
+    /// block it was triggered by (dropAll instead of remapping the kept tail).
+    @Test("a carry that crosses the prune threshold prunes, and the block survives the prune")
+    func carryCrossingThresholdPrunesAndKeepsBlock() async throws {
+        // Budget 2,000 tokens, threshold 1,600 (~4,800 characters). Before the carry the history is
+        // about 3,900 characters; the 2,000-character memory takes the request past the threshold.
+        let longMemory = "Bastion host notes: " + String(repeating: "x", count: 2_000)
+        let config = ModelConfiguration(name: "test", providerID: "test", modelID: "small", maxOutputTokens: 1_000, maxContextTokens: 3_000)
+        let provider = ScriptedProvider(Self.replies(2))
+        let harness = await Self.makeSmith(provider: provider, memoryText: longMemory, llmConfig: config)
+        await harness.agent.start()
+        try await Self.sendUserMessage("background " + String(repeating: "a", count: 2_400), to: harness, awaitingRequestCount: 1, from: provider)
+        let hitText = "\(Self.hitWord) now " + String(repeating: "b", count: 1_500)
+        try await Self.sendUserMessage(hitText, to: harness, awaitingRequestCount: 2, from: provider)
+        await harness.agent.stop()
+
+        let first = provider.receivedRequests[0]
+        #expect(Self.occurrences(of: "earlier messages were pruned", in: first) == 0)
+        let second = provider.receivedRequests[1]
+        #expect(Self.occurrences(of: "earlier messages were pruned", in: second) == 1)
+        let last = try #require(second.last)
+        #expect(Self.text(last).contains(hitText))
+        #expect(Self.text(last).contains(longMemory))
+        #expect(Self.occurrences(of: longMemory, in: second) == 1)
     }
 }

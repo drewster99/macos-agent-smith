@@ -8,7 +8,8 @@ public struct TaskUpdateTool: AgentTool {
     /// Re-arms Brown's silence nudge — its supervisor has just heard from it.
     public var successEffects: Set<ToolEffect> { [.reportedTaskProgress] }
 
-    public let name = "task_update"
+    public static let toolName = "task_update"
+    public let name = Self.toolName
     public let toolDescription = """
         Send a progress update about your current task. It goes to Smith — or, if your task is a \
         child task, to the worker of the task that created it. No status change occurs. Optionally \
@@ -46,6 +47,10 @@ public struct TaskUpdateTool: AgentTool {
 
     public func execute(arguments: [String: AnyCodable], context: ToolContext) async throws -> ToolExecutionResult {
         guard case .string(let message) = arguments["message"] else {
+            throw ToolCallError.missingRequiredArgument("message")
+        }
+        // A blank update says nothing, and a coordinator's delivery refuses one after it is recorded.
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ToolCallError.missingRequiredArgument("message")
         }
 

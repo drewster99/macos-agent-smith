@@ -6,7 +6,8 @@ import Foundation
 /// Automatically checks for semantically similar existing memories and consolidates
 /// via LLM merge when a close match is found.
 struct SaveMemoryTool: AgentTool {
-    let name = "save_memory"
+    static let toolName = "save_memory"
+    let name = Self.toolName
     let toolDescription = """
         Save a piece of information to long-term memory for future retrieval. \
         Saved memories are surfaced automatically by semantic search on future tasks, \

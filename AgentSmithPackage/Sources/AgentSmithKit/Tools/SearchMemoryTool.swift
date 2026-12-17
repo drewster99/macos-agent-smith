@@ -5,7 +5,8 @@ import Foundation
 /// Available to both Smith and Brown. Returns matching memories (prioritized) and
 /// relevant prior task summaries, ranked by semantic similarity.
 struct SearchMemoryTool: AgentTool {
-    let name = "search_memory"
+    static let toolName = "search_memory"
+    let name = Self.toolName
     let toolDescription = """
         Search long-term memory and prior task history using natural language. \
         Returns saved memories and summaries of past tasks, ranked by semantic similarity \

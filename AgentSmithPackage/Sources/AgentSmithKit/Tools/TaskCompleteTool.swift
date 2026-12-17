@@ -5,7 +5,8 @@ public struct TaskCompleteTool: AgentTool {
     /// Submitting work is a task communication. Parking is handled separately, by `handoffLifecycleTools`.
     public var successEffects: Set<ToolEffect> { [.reportedTaskProgress] }
 
-    public let name = "task_complete"
+    public static let toolName = "task_complete"
+    public let name = Self.toolName
     public let toolDescription = """
         Submit your completed work for review. Provide the full result — do not summarize. \
         After calling this, stop working and wait for Smith's verdict. \

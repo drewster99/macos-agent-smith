@@ -888,7 +888,7 @@ final class AppViewModel {
             }
             providers[role] = shared.llmKit.makeProvider(configuration: resolved, provider: modelProvider)
             apiTypes[role] = modelProvider.apiType
-            thinkingReplayByRole[role] = PreservedThinkingReplay(endpoint: modelProvider.endpoint)
+            thinkingReplayByRole[role] = PreservedThinkingReplay(provider: modelProvider)
             let injection = resolveInjectionCapabilities(providerID: providerID, modelID: modelID, roleLabel: role.displayName)
             visionByRole[role] = injection.vision
             documentsByRole[role] = injection.documents
@@ -2268,7 +2268,7 @@ final class AppViewModel {
             }
             providers[role] = shared.llmKit.makeProvider(configuration: resolved, provider: modelProvider)
             apiTypes[role] = modelProvider.apiType
-            thinkingReplayByRole[role] = PreservedThinkingReplay(endpoint: modelProvider.endpoint)
+            thinkingReplayByRole[role] = PreservedThinkingReplay(provider: modelProvider)
             let injection = resolveInjectionCapabilities(providerID: providerID, modelID: modelID, roleLabel: role.displayName)
             visionByRole[role] = injection.vision
             documentsByRole[role] = injection.documents

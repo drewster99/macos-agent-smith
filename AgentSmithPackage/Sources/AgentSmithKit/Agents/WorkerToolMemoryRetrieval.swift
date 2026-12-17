@@ -43,9 +43,9 @@ enum WorkerToolMemoryRetrieval {
     /// `read_tool_output` (the call's own earlier output), and the orchestration tools, whose results
     /// are bookkeeping. Attaching memories to them is noise.
     static let exemptToolNames: Set<String> = [
-        "save_memory", "search_memory", ReadToolOutputTool.toolName,
-        "task_update", "task_complete", RequestHelpTool.toolName, "report_precondition_unmet",
-        "reply_to_user", "wait_for_child_tasks"
+        SaveMemoryTool.toolName, SearchMemoryTool.toolName, ReadToolOutputTool.toolName,
+        TaskUpdateTool.toolName, TaskCompleteTool.toolName, RequestHelpTool.toolName,
+        ReportPreconditionUnmetTool.toolName, ReplyToUserTool.toolName, WaitForChildTasksTool.toolName
     ]
 
     /// The most hits one retrieval (call or error) contributes. The carried table's own cap
@@ -116,7 +116,9 @@ enum WorkerToolMemoryRetrieval {
             return .settingOff
         }
         var errorResults = SemanticSearchResults(memories: [], taskSummaries: [])
-        if !succeeded {
+        // An empty error has nothing to match: its query would be the bare tool name, whose generic
+        // hits would be labelled "for the error" and displace the call's own hits.
+        if !succeeded, !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // Both lookups read the same resolved setting; one turned OFF between them leaves the
             // error retrieval empty, never a half-reported state.
             if case .retrieved(let results) = await lookUp(errorQuery(toolName: toolName, errorText: output)) {

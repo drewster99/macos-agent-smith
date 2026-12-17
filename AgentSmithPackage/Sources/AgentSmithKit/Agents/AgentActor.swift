@@ -1400,7 +1400,8 @@ public actor AgentActor {
         pendingPreResetTokens = llmTurns.last?.usage?.inputTokens
         conversationHistory = compacted
         lastTurnMessageCount = conversationHistory.count
-        markHistoryRewritten()
+        // The tail moved behind [system, summary]; memories carried on it move with it.
+        markHistoryRewritten(anchors: .remap { $0 >= tailStart ? $0 - tailStart + 2 : nil })
         pushLiveContext()
         return .compacted(before: count, after: compacted.count)
     }
@@ -1917,8 +1918,10 @@ public actor AgentActor {
             // Smith only: memories for the user's newest message, carried on the final user message.
             // Here, after every drain, the debounce and the prune — a retrieval earlier in the
             // iteration would be anchored on a message those can still merge into, move or remove.
-            if configuration.role == .smith {
-                await carryAutoMemoryContextIfNeeded()
+            // The prune above ran before this block existed, so a carry re-checks the size: the
+            // block can push the request past the threshold on its own.
+            if configuration.role == .smith, await carryAutoMemoryContextIfNeeded() {
+                await pruneHistoryIfNeeded()
             }
 
             // Set when the error reaching the catch below came from the provider call itself, as
@@ -4550,10 +4553,11 @@ public actor AgentActor {
     /// user message that retrieves the same memory, and expires after
     /// `CarriedMemories.carriedMemoryMaximumTurns` turns without a hit. The transcript's user row is
     /// untouched; the search is shown as its own `memory_searched` banner.
-    private func carryAutoMemoryContextIfNeeded() async {
-        guard let query = pendingAutoContextQuery else { return }
+    /// Returns whether a block was carried.
+    private func carryAutoMemoryContextIfNeeded() async -> Bool {
+        guard let query = pendingAutoContextQuery else { return false }
         pendingAutoContextQuery = nil
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty else { return false }
 
         let historyRewriteCountAtRetrieval = historyRewriteCount
         // Resolved-setting-driven retrieval for a user message (`.smithUserMessage`): memories on /
@@ -4562,12 +4566,12 @@ public actor AgentActor {
         // resembles this?" is a question about a TASK (`.newTask` retrieval), not a conversational
         // turn. Failure degrades to empty inside `retrieveContext` — no auto-context this time.
         let results = await toolContext.retrieveContext(.smithUserMessage, query)
-        guard !results.isEmpty else { return }
+        guard !results.isEmpty else { return false }
 
         // A `/clear` or compaction during the search replaced the message the query came from.
         guard historyRewriteCount == historyRewriteCountAtRetrieval else {
             Self.agentLogger.notice("Smith auto-context: the history was rewritten during the memory search; its \(results.memories.count + results.taskSummaries.count, privacy: .public) hits were not carried")
-            return
+            return false
         }
         // Every drain ends in a user text turn (`appendUserTurnMergingWithPrevious`), and nothing is
         // appended between the drains and here, so the final message is the user turn holding the query.
@@ -4575,7 +4579,7 @@ public actor AgentActor {
               conversationHistory[anchorIndex].role == .user,
               case .text = conversationHistory[anchorIndex].content else {
             Self.agentLogger.fault("Smith auto-context: the history does not end in a user text turn; \(results.memories.count + results.taskSummaries.count, privacy: .public) hits were not carried")
-            return
+            return false
         }
         carryMemoryHits(CarriedMemoryEntry.entries(from: results), onHistoryMessageAt: anchorIndex, framing: .smithAutoContext)
 
@@ -4614,6 +4618,7 @@ public actor AgentActor {
             content: query,
             metadata: bannerMetadata
         ))
+        return true
     }
 
     /// Smith's auto-attached memory + prior tasks block for `results`, exactly as a request carries it
@@ -5224,7 +5229,9 @@ public actor AgentActor {
         newHistory.append(contentsOf: conversationHistory[keepFromIndex...])
         conversationHistory = newHistory
         lastTurnMessageCount = conversationHistory.count
-        markHistoryRewritten()
+        // The kept tail moved behind [system, prune note]; memories carried on it move with it, so
+        // the block Smith just carried on the final user message survives the prune it caused.
+        markHistoryRewritten(anchors: .remap { $0 >= keepFromIndex ? $0 - keepFromIndex + 2 : nil })
         pushLiveContext()
 
         let roleName = configuration.role.displayName

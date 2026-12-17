@@ -251,7 +251,9 @@ extension OrchestrationRuntime {
         lines.append(toolLine)
         lines.append("- \(lastToolCallPhrase(activity, now: now))")
         if let lastUpdate = activity.lastUpdate {
-            lines.append("- \(activity.updateCount) task_update(s) in this window; the last at \(RuntimeDateFormatters.clock.string(from: lastUpdate.at)): \"\(preview(of: lastUpdate.text))\"")
+            // The child's own words go inside the same boundary as a direct update, so quoted text
+            // cannot pass for the digest's framing (`preview` neutralizes the markers inside it).
+            lines.append("- \(activity.updateCount) task_update(s) in this window; the last at \(RuntimeDateFormatters.clock.string(from: lastUpdate.at)): \(ChildTaskUpdateDelivery.openingMarker)\(preview(of: lastUpdate.text))\(ChildTaskUpdateDelivery.closingMarker)")
         } else {
             lines.append("- No task_update in this window.")
         }

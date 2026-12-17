@@ -7046,12 +7046,12 @@ public actor OrchestrationRuntime {
                 await self?.lookUpWorkerToolMemories(query: query) ?? .retrieved(SemanticSearchResults(memories: [], taskSummaries: []))
             },
             deliverTaskBriefing: { [weak self] workerID, taskID, text in
-                guard let self else { return }
+                guard let self else { return false }
                 guard let task = await self.taskStore.task(id: taskID) else {
-                    retrievalLogger.error("task briefing for worker \(workerID.uuidString, privacy: .public) not delivered: task \(taskID.uuidString, privacy: .public) is not in the store")
-                    return
+                    stopLogger.error("task briefing for worker \(workerID.uuidString, privacy: .public) not delivered: task \(taskID.uuidString, privacy: .public) is not in the store")
+                    return false
                 }
-                await self.deliverTaskBriefing(toWorker: workerID, task: task, text: text)
+                return await self.deliverTaskBriefing(toWorker: workerID, task: task, text: text)
             },
             recordFileRead: { path in
                 filesReadInSession?.record(PathNormalization.normalize(path))

@@ -7,7 +7,8 @@ import Foundation
 /// it can check itself), so this is never a way out of hard work: an undeclared blocker goes through
 /// `request_help`. After a report is accepted the worker stops; the runtime ends it.
 public struct ReportPreconditionUnmetTool: AgentTool {
-    public let name = "report_precondition_unmet"
+    public static let toolName = "report_precondition_unmet"
+    public let name = Self.toolName
     public let toolDescription = """
         Report that one of this task's DECLARED preconditions (listed in your briefing under \
         "Preconditions", each with its id) is false. The task is then BLOCKED immediately — no result is \

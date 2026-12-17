@@ -1,4 +1,5 @@
 import Foundation
+import SwiftLLMKit
 
 /// How an agent's endpoint treats a replayed Anthropic thinking block whose prefix changed.
 ///
@@ -7,11 +8,10 @@ import Foundation
 /// expires or is evicted, so every assistant turn after that point replays a block the API considers
 /// invalid. What happens next depends on the endpoint, and only the request builder can act on it.
 ///
-/// SwiftLLMKit's `AnthropicProvider` sends `thinking.block_binding: drop_block` only to Anthropic's
-/// own API (`AnthropicProvider.sendsThinkingBlockBinding(to:)`, internal to the kit). Every other
-/// endpoint speaking the Anthropic wire format gets the plain request and answers an invalidated block
-/// with a 400, which is permanent and stops the agent. `init(endpoint:)` mirrors that host check,
-/// because the kit does not expose it; keep the two in step.
+/// SwiftLLMKit sends `thinking.block_binding: drop_block` only where
+/// `ModelProvider.dropsInvalidatedThinkingBlocks` holds. Every other endpoint speaking the Anthropic
+/// wire format gets the plain request and answers an invalidated block with a 400, which is
+/// permanent and stops the agent.
 public enum PreservedThinkingReplay: Sendable, Equatable {
     /// The endpoint drops an invalidated block itself (`block_binding: drop_block`), so the request
     /// replays the blocks unchanged and the API decides which ones still hold.
@@ -21,9 +21,9 @@ public enum PreservedThinkingReplay: Sendable, Equatable {
     /// also the safe choice when the endpoint is not known.
     case requestMustOmitInvalidatedBlocks
 
-    /// The handling for a provider whose base URL is `endpoint`.
-    public init(endpoint: URL) {
-        self = endpoint.host?.lowercased() == "api.anthropic.com"
+    /// The handling for requests sent to `provider`.
+    public init(provider: ModelProvider) {
+        self = provider.dropsInvalidatedThinkingBlocks
             ? .endpointDropsInvalidatedBlocks
             : .requestMustOmitInvalidatedBlocks
     }

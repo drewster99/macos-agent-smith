@@ -115,6 +115,16 @@ struct WorkerToolMemoryRetrievalTests {
         #expect(recorder.queries == ["grep {}", "grep {}", "grep no such file"])
     }
 
+    /// Protects: a failed call with no error text runs no error lookup.
+    /// Fails if: the error query (the bare tool name) runs, labelling generic hits "for the error" and
+    /// displacing the call's own hits.
+    @Test("a failure with empty output runs the call query only", arguments: ["", "  \n\t "])
+    func emptyErrorSkipsErrorLookup(output: String) async {
+        let recorder = LookupRecorder { _ in .retrieved(Self.empty) }
+        _ = await WorkerToolMemoryRetrieval.retrieve(toolName: "bash", arguments: "{}", output: output, succeeded: false, lookUp: { recorder.lookUp($0) })
+        #expect(recorder.queries == ["bash {}"])
+    }
+
     /// Protects: the memory tools, `read_tool_output` and the orchestration tools get no retrieval.
     /// Fails if: any of them is looked up.
     @Test("exempt tools are never looked up", arguments: [

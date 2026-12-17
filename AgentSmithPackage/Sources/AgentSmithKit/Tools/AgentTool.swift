@@ -432,7 +432,8 @@ public struct ToolContext: Sendable {
     /// runtime's ONE delivery (`OrchestrationRuntime.deliverTaskBriefing`), which also hands over the
     /// task's attachments and its pinned task-level memories and arranges the first-turn
     /// acknowledgement — a channel message can carry none of the last two. For `provide_help`'s respawn.
-    public let deliverTaskBriefing: @Sendable (UUID, UUID, String) async -> Void
+    /// Returns false when nothing was delivered: the worker is no longer live, or the task left the store.
+    public let deliverTaskBriefing: @Sendable (UUID, UUID, String) async -> Bool
     /// Records that a file at the given path was successfully read during this agent session.
     public let recordFileRead: @Sendable (String) -> Void
     /// Returns true if the file at the given path was read during this agent session.
@@ -558,7 +559,9 @@ public struct ToolContext: Sendable {
         // Unwired (no runtime): the point reads as switched off, so nothing is retrieved and the
         // worker's disabled branch says so.
         lookUpWorkerToolMemories: @escaping @Sendable (String) async -> WorkerToolMemoryLookup = { _ in .settingOff },
-        deliverTaskBriefing: @escaping @Sendable (UUID, UUID, String) async -> Void = { _, _, _ in },
+        // Unwired (no runtime, so no worker that can be torn down): nothing to deliver to and nothing
+        // that can fail; the help row posted to the channel is the only record.
+        deliverTaskBriefing: @escaping @Sendable (UUID, UUID, String) async -> Bool = { _, _, _ in true },
         recordFileRead: @escaping @Sendable (String) -> Void = { _ in },
         hasFileBeenRead: @escaping @Sendable (String) -> Bool = { _ in false },
         // Every production code path wires these through to the shared ToolExecutionTracker.
@@ -666,8 +669,9 @@ public struct ToolContext: Sendable {
         var stamped = message
         // Brown is bound to one task, so its messages carry that task's id. Smith is not — and
         // with several tasks running concurrently there is no single "current" task to attribute
-        // a Smith message to, so Smith's channel messages are left un-task-stamped (nothing
-        // consumes ChannelMessage.taskID for grouping; it's provenance only). This is why
+        // a Smith message to, so Smith's channel messages are left un-task-stamped. A worker's
+        // stamp is load-bearing: `OrchestrationRuntime.buildBrownActivityDigest` attributes each
+        // task's activity by it, for Smith's digest and a coordinator's. This is why
         // `TaskStore.currentActiveTask()` was retired.
         if stamped.taskID == nil, agentRole != .smith {
             stamped.taskID = await taskStore.taskForAgent(agentID: agentID)?.id

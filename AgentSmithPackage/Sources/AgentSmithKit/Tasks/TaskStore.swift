@@ -585,18 +585,24 @@ public actor TaskStore {
 
     /// Every pending update delivery in this store, oldest update first.
     public func readyUpdateDeliveries() -> [ReadyTaskUpdateDelivery] {
+        // Each update's date is looked up once, not per comparison: a child's update list is unbounded.
         tasks.values
-            .flatMap { task in
-                task.pendingUpdateDeliveries.map {
-                    ReadyTaskUpdateDelivery(child: task, delivery: $0, durableThrough: updateDeliveryDurabilitySeq[$0.updateID] ?? 0)
+            .flatMap { task -> [(ready: ReadyTaskUpdateDelivery, date: Date)] in
+                guard !task.pendingUpdateDeliveries.isEmpty else { return [] }
+                var dateByUpdateID: [UUID: Date] = [:]
+                for update in task.updates {
+                    if let id = update.id { dateByUpdateID[id] = update.date }
+                }
+                return task.pendingUpdateDeliveries.map {
+                    (ReadyTaskUpdateDelivery(child: task, delivery: $0, durableThrough: updateDeliveryDurabilitySeq[$0.updateID] ?? 0),
+                     dateByUpdateID[$0.updateID] ?? .distantPast)
                 }
             }
             .sorted { lhs, rhs in
-                let lhsDate = lhs.child.updates.first { $0.id == lhs.delivery.updateID }?.date ?? .distantPast
-                let rhsDate = rhs.child.updates.first { $0.id == rhs.delivery.updateID }?.date ?? .distantPast
-                if lhsDate != rhsDate { return lhsDate < rhsDate }
-                return lhs.delivery.updateID.uuidString < rhs.delivery.updateID.uuidString
+                if lhs.date != rhs.date { return lhs.date < rhs.date }
+                return lhs.ready.delivery.updateID.uuidString < rhs.ready.delivery.updateID.uuidString
             }
+            .map(\.ready)
     }
 
     /// Removes a delivered update delivery. A no-op when the task or entry is gone.
@@ -637,10 +643,15 @@ public actor TaskStore {
     /// Pure: the caller forgets the dropped records' durability tracking (`forgetEffects(of:)`) only
     /// once the move has succeeded — a failed move leaves the task active with its effects, which
     /// must still wait for disk.
-    /// Undelivered child updates go the same way: the coordinator, if still coordinating, gets a
-    /// departure note for an unfinished child instead.
+    /// Undelivered child updates go the same way. A coordinator still coordinating gets a departure
+    /// note for an UNFINISHED child; a finished child's late updates are lost (its outcome is still
+    /// delivered), so the drop is logged.
     private func droppingPendingEffects(_ task: AgentTask) -> AgentTask {
         guard !task.pendingEffects.isEmpty || !task.pendingUpdateDeliveries.isEmpty else { return task }
+        if !task.pendingUpdateDeliveries.isEmpty {
+            let droppedCount = task.pendingUpdateDeliveries.count
+            Self.persistenceLogger.notice("Task \(task.id.uuidString, privacy: .public) left the active list with \(droppedCount, privacy: .public) undelivered task_update(s) for its coordinator; they are dropped")
+        }
         var stripped = task
         stripped.pendingEffects.removeAll()
         stripped.pendingUpdateDeliveries.removeAll()

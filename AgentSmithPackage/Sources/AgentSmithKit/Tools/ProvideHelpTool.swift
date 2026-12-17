@@ -130,7 +130,9 @@ struct ProvideHelpTool: AgentTool {
             // A new worker gets its briefing through the runtime's one delivery, which also hands
             // over the task's attachments and its pinned memories — a channel message carries
             // neither. The row below stays for the user, marked so no agent takes it in twice.
-            await context.deliverTaskBriefing(brownID, taskID, content)
+            guard await context.deliverTaskBriefing(brownID, taskID, content) else {
+                return .failure("A new Brown was spawned for the answer, but it ended (or the task was removed) before it received it. The answer was not delivered.")
+            }
             ChannelMessage.stampingTranscriptOnly(into: &metadata)
         }
         await context.post(ChannelMessage(

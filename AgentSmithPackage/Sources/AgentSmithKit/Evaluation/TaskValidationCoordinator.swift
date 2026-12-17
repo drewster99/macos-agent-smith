@@ -1656,9 +1656,14 @@ extension OrchestrationRuntime {
             // This used to be a thin title + description + progress copy posted as the message below.
             let refreshed = await taskStore.task(id: taskID) ?? task
             let briefing = await composeBrownTaskBriefing(for: refreshed) + "\n\n" + changesRequired
-            await deliverTaskBriefing(toWorker: brownID, task: refreshed, text: briefing)
-            // The row stays so the user sees the rejections; the worker already has them.
-            ChannelMessage.stampingTranscriptOnly(into: &metadata)
+            if await deliverTaskBriefing(toWorker: brownID, task: refreshed, text: briefing) {
+                // The row stays so the user sees the rejections; the worker already has them.
+                ChannelMessage.stampingTranscriptOnly(into: &metadata)
+            } else {
+                // The new worker was torn down before its briefing arrived. Whatever starts the task
+                // next is briefed from the task's updates, so the rejections go there.
+                await taskStore.addUpdate(id: taskID, message: "Validation rejected \(rejected.count) criterion(s); the worker started for the rework ended before it was briefed:\n\(punchList)")
+            }
         }
         await channel.post(ChannelMessage(
             sender: .system,
