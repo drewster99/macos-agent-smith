@@ -6570,6 +6570,42 @@ public actor OrchestrationRuntime {
         return true
     }
 
+    /// Tells Smith the user created a task from the New Task sheet (`UserTaskAction.created`).
+    ///
+    /// Reads the task back from the store rather than trusting what the caller created: the notice
+    /// must describe the task that actually survived — a creation whose later seeding (criteria,
+    /// steps) was refused still left a task behind, and auto-run may already have started it.
+    /// Returns false — posting nothing — when the task is no longer in the active list, when it is
+    /// a template (a launcher that never runs on its own, so there is nothing for Smith to avoid
+    /// duplicating or to report), or when no Smith is running.
+    @discardableResult
+    public func notifySmithOfUserCreatedTask(taskID: UUID) async -> Bool {
+        guard let task = await taskStore.task(id: taskID) else { return false }
+        // Read after the store suspension, so the wording matches the setting at posting time.
+        guard let text = Self.userCreatedTaskNotice(for: task, autoRunEnabled: autoAdvanceEnabled) else { return false }
+        return await notifySmithOfUserTaskAction(.created, taskID: taskID, text: text)
+    }
+
+    /// The text of Smith's notice about a task the user created from the app; nil for a template.
+    ///
+    /// Promises no start the runtime won't make: creating a task does not drain the pending queue,
+    /// so a pending task starts on its own only when auto-run is on AND a worker slot later frees
+    /// (`drainPendingTaskQueue`); with auto-run off nothing starts it.
+    static func userCreatedTaskNotice(for task: AgentTask, autoRunEnabled: Bool) -> String? {
+        guard !task.isTemplate else { return nil }
+        let startNote: String
+        switch task.status {
+        case .pending where autoRunEnabled:
+            startNote = "It is pending; creating it did not start it. Auto-run is on, so it starts on its own the next time a worker slot frees (when a running task ends); if no task is running, it waits until the user presses Play or asks you to run it."
+        case .pending:
+            startNote = "It is pending and was not started. Auto-run is off, so nothing starts it on its own; it starts when the user presses Play or asks you to run it."
+        case .starting, .running, .completed, .failed, .paused, .awaitingReview, .awaitingHelp,
+             .interrupted, .scheduled, .validating:
+            startNote = "Its status is now \(task.status.displayName)."
+        }
+        return "User action in the app: the user created a task from the New Task sheet. Task: \"\(task.title)\" (ID: \(task.id.uuidString)). \(startNote) Do not create a duplicate of it. Mention it only if it is relevant to the conversation; no reply to the user is needed."
+    }
+
     /// Posts a private message from the user directly to the agent with the given role.
     public func sendDirectMessage(to role: AgentRole, text: String) async {
         guard let agentID = agentIDForRole(role) else { return }

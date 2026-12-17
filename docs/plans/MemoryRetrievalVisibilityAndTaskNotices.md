@@ -182,6 +182,15 @@ Tests:
 
 ## Phase 4 — Smith hears about user-created tasks and self-terminated workers
 
+Status: IMPLEMENTED 2026-12-16 (`OrchestrationRuntime.notifySmithOfUserCreatedTask` /
+`userCreatedTaskNotice`, `SmithTaskBriefing` `.workerSelfTerminated` note, `CoordinatorTaskBriefing`
+replace + `.failed`-arm wording; tests in `SmithTaskNoticeTests`). The notice re-reads the task from the
+store after seeding, so criteria/steps refusals still notify; templates and departed tasks get none.
+Finding: creating a task from the sheet does not drain the pending queue, so a pending task starts on its
+own only when auto-run is on AND a slot later frees; the notice says exactly that. Whether the sheet should
+kick a drain is left for a user decision. No app test bundle exists, so the `AppViewModel` call site is
+covered only by the build; its logic lives in the package and is tested there (#22).
+
 User-created task:
 - `AppViewModel.createManualTask` → `runtime.notifySmithOfUserTaskAction(.created, …)` with a new
   `UserTaskAction.created` case. That kind already passes `smithAcceptsMessage`. Text: the user created

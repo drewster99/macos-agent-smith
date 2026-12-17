@@ -39,8 +39,11 @@ public enum CoordinatorTaskBriefing {
                 do the work another way, or report the blocker with `request_help`. \(tail)]
                 """
         case .failed:
+            // A worker that ended itself fails its task (running → failed), so self-termination is
+            // reported here, not as a stall.
+            let how = transition.cause == .workerSelfTerminated ? " — its worker ended itself before finishing" : ""
             return """
-                [System: \(subject) FAILED.\(resultSection(task)) \
+                [System: \(subject) FAILED\(how).\(resultSection(task)) \
                 Its updates (`get_task_details`) say why. Decide whether your own task can still \
                 succeed: create a different child task, do the work yourself, or report the blocker \
                 with `request_help`. \(tail)]
@@ -75,7 +78,6 @@ public enum CoordinatorTaskBriefing {
         case .scheduledAction(.interrupt): return "STOPPED by a scheduled action"
         case .smithSetStatus: return "stopped by Smith"
         case .smithTerminatedWorker: return "stopped — Smith ended its worker"
-        case .workerSelfTerminated: return "INTERRUPTED — its worker ended itself"
         case .orphanRecovered: return "INTERRUPTED — its worker was lost"
         // Resumes on its own (`capacityShed`, `providerUnavailable`), or every worker is going
         // down with it.
@@ -84,8 +86,9 @@ public enum CoordinatorTaskBriefing {
         // Only ever written once the coordinator has stopped coordinating, so there is no one to tell.
         case .coordinatorEnded:
             return nil
-        // Never moves a task to paused or interrupted.
-        case .scheduledAction(.run), .scheduledAction(.summarize), .startClaimed, .startAbandoned,
+        // Never moves a task to paused or interrupted. (`workerSelfTerminated` writes only
+        // running → failed, which the `.failed` arm of `note` reports.)
+        case .workerSelfTerminated, .scheduledAction(.run), .scheduledAction(.summarize), .startClaimed, .startAbandoned,
              .spawnFailed, .spawnFailedAtRuntimeStart, .preconditionUnmet, .workerStarted, .workerStartedAtRuntimeStart,
              .submittedForValidation, .validationPassed, .validationFailedNoProgress,
              .validationEscalated, .userAcceptanceRequested, .signOffContractChanged,
@@ -102,7 +105,8 @@ public enum CoordinatorTaskBriefing {
     /// with Smith, because they wait on the user and Smith is the one who talks to the user.
     public static func replacesSmithBriefing(_ cause: TaskTransitionCause) -> Bool {
         switch cause {
-        case .workerStarted, .spawnFailed, .preconditionUnmet, .validationPassed, .validationFailedNoProgress:
+        case .workerStarted, .spawnFailed, .preconditionUnmet, .validationPassed, .validationFailedNoProgress,
+             .workerSelfTerminated:
             return true
         default:
             // Fails toward Smith: a cause added later keeps its Smith note until someone decides

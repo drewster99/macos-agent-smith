@@ -1832,6 +1832,8 @@ final class AppViewModel {
             taskActionError = problem
             return false
         }
+        // Why a seed below was refused; the task itself survives such a refusal.
+        var seedingProblem: String?
         if !acceptanceCriteria.isEmpty {
             // Unreachable today (a new task is `.pending`/`.scheduled` with no ledger). Reported
             // rather than discarded — but deliberately NOT rolled back, unlike the half-built
@@ -1849,23 +1851,30 @@ final class AppViewModel {
             // The duplicate-Create risk that argues for closing is handled by SAYING the task
             // exists, rather than by hiding the problem.
             if let problem = await taskStore.setAcceptanceCriteria(id: task.id, criteria: acceptanceCriteria) {
-                taskActionError = """
+                seedingProblem = """
                     The task "\(task.title)" WAS created, but its acceptance criteria were rejected: \(problem)
                     Don't create it again — close this and add the criteria from the task's detail view.
                     """
-                return false
             }
         }
-        if !steps.isEmpty {
+        if seedingProblem == nil, !steps.isEmpty {
             // Reported, not rolled back — same reasoning as the criteria seed above. The task and
             // everything else the user typed survives; the step editor fixes the plan in place.
             if let problem = await taskStore.setSteps(id: task.id, steps: steps) {
-                taskActionError = """
+                seedingProblem = """
                     The task "\(task.title)" WAS created, but its steps were rejected: \(problem)
                     Don't create it again — close this and add the steps from the task's detail view.
                     """
-                return false
             }
+        }
+        // Smith is told about every task the user created that survived, including one whose
+        // criteria or steps were refused above — it exists either way, and Smith would otherwise
+        // create a duplicate when the user mentions the same work. After the seeding, so the notice
+        // describes the task as stored. The runtime decides what is said and skips templates.
+        await runtime?.notifySmithOfUserCreatedTask(taskID: task.id)
+        if let seedingProblem {
+            taskActionError = seedingProblem
+            return false
         }
         return true
     }
@@ -2133,7 +2142,7 @@ final class AppViewModel {
             return .resume
         case .deleted:
             return shared.deletedTasks.contains { $0.id == taskID } ? .undelete : nil
-        case .retryRequested, .runAgainRequested, .undeleted, .deferredForCapacity, .helpAnswered:
+        case .retryRequested, .runAgainRequested, .undeleted, .deferredForCapacity, .helpAnswered, .created:
             return nil
         }
     }

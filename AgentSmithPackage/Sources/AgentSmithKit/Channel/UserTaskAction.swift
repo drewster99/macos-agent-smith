@@ -24,6 +24,9 @@ public enum UserTaskAction: String, Codable, Sendable, Hashable, CaseIterable {
     /// The user answered a task's help request from the app; Smith is asked to relay it with
     /// `provide_help` (the only path that resumes a help park).
     case helpAnswered = "help_answered"
+    /// The user created a task from the New Task sheet. Without this Smith never learns the task
+    /// exists and may create a duplicate when the user mentions the same work.
+    case created = "created"
 }
 
 public extension AnyCodable {

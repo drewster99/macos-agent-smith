@@ -7,7 +7,8 @@ import Foundation
 /// Covers the transitions Smith was told about before this existed (decision 2026-09-24: same set,
 /// same text), WIDENED 2026-10-02 to the user-acceptance park and its sign-off: without a note Smith
 /// could not tell the user a gated task is waiting on them, nor recognize their reply as the decision
-/// to relay. Notes about things that are NOT
+/// to relay, and 2026-12-16 to a worker that ended itself (the task fails and nobody else tells
+/// Smith). Notes about things that are NOT
 /// status changes (a refused scheduled run, delete / undelete / retry / run again) and the user
 /// actions posted as `.userTaskAction` rows stay where they are.
 public enum SmithTaskBriefing {
@@ -89,6 +90,15 @@ public enum SmithTaskBriefing {
                 `run_task`, recreate, or fail it. No action is needed from you; if the user asks, point them \
                 to the notice about the worker's model.]
                 """
+        case .workerSelfTerminated:
+            // Written only as running → failed (`TaskTransitionCause.permits`): the worker's run loop ended
+            // on its own — retries exhausted, an unrecoverable error — with the task still running.
+            return """
+                [System: \(subject) FAILED — its worker ended itself (an unrecoverable error or \
+                exhausted retries) before finishing. Tell the user briefly. Before deciding whether to \
+                retry, read its last updates (`get_task_details`) to see how far it got and why it \
+                stopped. If the user wants it retried, `run_task` resets a failed task and runs it again.]
+                """
         case .coordinatorEnded:
             let coordinator = task.coordinatorTaskID.map { " (ID: \($0.uuidString))" } ?? ""
             return """
@@ -100,7 +110,7 @@ public enum SmithTaskBriefing {
              .spawnFailedAtRuntimeStart, .submittedForValidation, .validationEscalated,
              .validationBlocked, .validationReleased, .rejectionsReturned, .helpRequested,
              .helpProvided, .userPaused, .userStopped, .userFailed, .userRevalidated, .signOffContractChanged, .userSentBack,
-             .capacityShed, .scheduledAction, .scheduledTimeReached, .workerSelfTerminated,
+             .capacityShed, .scheduledAction, .scheduledTimeReached,
              .smithTerminatedWorker, .smithSetStatus, .orphanRecovered, .resetForRun,
              .reopenedForRun, .templateLauncherNormalized, .coldBootRecovery,
              .coldBootSpawnAbandoned, .coldBootRevalidate, .sessionShutdown, .sessionDeletion:

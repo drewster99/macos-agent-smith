@@ -210,7 +210,7 @@ struct SmithTaskBriefingTests {
             .startClaimed, .startAbandoned, .submittedForValidation, .validationEscalated,
             .validationBlocked, .validationReleased, .rejectionsReturned, .helpRequested, .helpProvided,
             .userPaused, .userStopped, .userFailed, .userRevalidated, .signOffContractChanged, .userSentBack, .capacityShed,
-            .scheduledAction(.pause), .scheduledTimeReached, .workerSelfTerminated, .smithTerminatedWorker,
+            .scheduledAction(.pause), .scheduledTimeReached, .smithTerminatedWorker,
             .smithSetStatus, .orphanRecovered, .resetForRun, .reopenedForRun, .templateLauncherNormalized,
             .coldBootRecovery(.interrupt), .coldBootSpawnAbandoned, .coldBootRevalidate, .sessionShutdown, .sessionDeletion
         ]
