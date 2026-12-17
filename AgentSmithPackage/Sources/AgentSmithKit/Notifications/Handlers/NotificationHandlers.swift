@@ -180,3 +180,15 @@ public struct CoordinatorBriefingNotificationHandler: NotificationHandler {
         return .deliver(note)
     }
 }
+
+/// Handles `child_task_update` notifications — a child task's `task_update` (`ChildTaskUpdateDelivery`).
+/// Renders the note for whoever receives it: the coordinator's worker, or Smith when the coordinator
+/// stopped coordinating before reading it. The payload holds the worker's clean text, so the guidance
+/// is always the receiver's own.
+public struct ChildTaskUpdateNotificationHandler: NotificationHandler {
+    public init() {}
+
+    public func handle(_ notification: AgentNotification, runtime: any NotificationRuntime) async throws -> HandlerOutcome {
+        .deliver(try ChildTaskUpdateDelivery.renderedText(for: notification))
+    }
+}

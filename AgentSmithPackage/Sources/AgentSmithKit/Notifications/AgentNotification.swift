@@ -33,6 +33,8 @@ public enum TriggerSource: Sendable, Codable, Equatable {
     case taskWatch(watchID: UUID, occurrence: Int)
     /// A task leaving the active list (archive, delete) — not a status transition.
     case taskLifecycle(taskID: UUID)
+    /// One progress update a task's worker posted with `task_update` (`AgentTask.TaskUpdate.id`).
+    case taskUpdate(taskID: UUID, updateID: UUID)
     /// Forward-compat: a trigger written by a NEWER build decodes here rather than throwing.
     /// Sources are added freely, so an old build must tolerate an unrecognized trigger without
     /// bricking the decode of a whole persisted array — hence the custom `Codable` below, NOT the
@@ -48,12 +50,13 @@ public enum TriggerSource: Sendable, Codable, Equatable {
         case .taskTransition: return "tasktransition"
         case .taskWatch: return "taskwatch"
         case .taskLifecycle: return "tasklifecycle"
+        case .taskUpdate: return "taskupdate"
         case .unknown: return "unknown"
         }
     }
 
-    private enum Kind: String, Codable { case timer, inboundMessageObserver, taskTransition, taskWatch, taskLifecycle, unknown }
-    private enum CodingKeys: String, CodingKey { case kind, scheduleID, occurrence, taskID, statusRevision, watchID, watchOccurrence }
+    private enum Kind: String, Codable { case timer, inboundMessageObserver, taskTransition, taskWatch, taskLifecycle, taskUpdate, unknown }
+    private enum CodingKeys: String, CodingKey { case kind, scheduleID, occurrence, taskID, statusRevision, watchID, watchOccurrence, updateID }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -80,6 +83,11 @@ public enum TriggerSource: Sendable, Codable, Equatable {
             )
         case .taskLifecycle:
             self = .taskLifecycle(taskID: try container.decode(UUID.self, forKey: .taskID))
+        case .taskUpdate:
+            self = .taskUpdate(
+                taskID: try container.decode(UUID.self, forKey: .taskID),
+                updateID: try container.decode(UUID.self, forKey: .updateID)
+            )
         case .unknown:
             self = .unknown
         }
@@ -105,6 +113,10 @@ public enum TriggerSource: Sendable, Codable, Equatable {
         case .taskLifecycle(let taskID):
             try container.encode(Kind.taskLifecycle, forKey: .kind)
             try container.encode(taskID, forKey: .taskID)
+        case .taskUpdate(let taskID, let updateID):
+            try container.encode(Kind.taskUpdate, forKey: .kind)
+            try container.encode(taskID, forKey: .taskID)
+            try container.encode(updateID, forKey: .updateID)
         case .unknown:
             try container.encode(Kind.unknown, forKey: .kind)
         }
@@ -121,7 +133,8 @@ public enum Recipient: Sendable, Codable, Hashable {
     case smith
     /// Whichever worker (Brown) is running a task — a PULL recipient: its queue waits for the task's
     /// next worker when none is live. Today only a coordinator's notes about its child tasks
-    /// (`KnownNotificationType.coordinatorBriefing`).
+    /// (`KnownNotificationType.coordinatorBriefing`) and its children's progress updates
+    /// (`KnownNotificationType.childTaskUpdate`).
     case taskWorker(taskID: UUID)
     /// An outward bridge (e.g. deliver back out to iMessage/Slack), named by target key.
     case external(String)

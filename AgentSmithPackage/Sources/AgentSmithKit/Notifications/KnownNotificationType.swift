@@ -25,4 +25,8 @@ public enum KnownNotificationType: String, CaseIterable, Sendable {
     /// A note for a coordinating worker about one of its child tasks (`CoordinatorTaskBriefing`):
     /// an outcome, a stall, or a departure. Dispatch `.deliver`, recipient `.taskWorker`.
     case coordinatorBriefing = "coordinator_briefing"
+    /// A child task's `task_update` (`ChildTaskUpdateDelivery`). Dispatch `.deliver`, recipient
+    /// `.taskWorker` (its coordinator's worker), or `.smith` when the coordinator stopped
+    /// coordinating before reading it.
+    case childTaskUpdate = "child_task_update"
 }

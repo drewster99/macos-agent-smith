@@ -1,11 +1,12 @@
 import Foundation
 
 /// Parks a coordinating worker until one of its child tasks reaches an outcome (completed, failed,
-/// waiting for review) or stalls (paused or stopped). The worker stays alive with its whole
-/// conversation and its task stays running — no new status (user decision 2026-10-05: "keeping it
-/// alive and NOT explicitly waiting"). While parked it takes no turns and gets no nudges; a note
-/// about one of its children (`KnownNotificationType.coordinatorBriefing`, drained from its broker
-/// queue) or any message handed to it wakes it.
+/// waiting for review), stalls (paused or stopped), or posts a progress update. The worker stays
+/// alive with its whole conversation and its task stays running — no new status (user decision
+/// 2026-10-05: "keeping it alive and NOT explicitly waiting"). While parked it takes no turns and
+/// gets no nudges; a note about one of its children (`KnownNotificationType.coordinatorBriefing`) or
+/// a child's update (`KnownNotificationType.childTaskUpdate`, decided 2026-12-11 — the same way Smith
+/// is woken by every update), drained from its broker queue, or any message handed to it wakes it.
 ///
 /// Parking is the tool's declared effect (`ToolEffect.waitsForChildTasks`), so it happens only on
 /// success. With no child that can still finish on its own (`ChildTaskProgress.isWaitable`), the
@@ -17,8 +18,8 @@ struct WaitForChildTasksTool: AgentTool {
     let toolDescription = """
         Wait for your child tasks (created with `create_child_task`). You pause — no turns, no \
         tool calls — until a child completes, fails, stops to wait for review, or is paused or \
-        stopped; then you are woken with what happened. Call it again to keep waiting on the \
-        others. Use it only when you have nothing else to do until a child finishes. If no child \
+        stopped, or a child posts a progress update; then you are woken with what happened. Call \
+        it again to keep waiting. Use it only when you have nothing else to do until a child finishes. If no child \
         can still finish on its own (all finished, or the rest paused, stopped or archived), it \
         does not wait and tells you where each one stands.
         """
@@ -49,7 +50,7 @@ struct WaitForChildTasksTool: AgentTool {
         let progress = children.map { ($0, $0.progressAsChildTask(resumesAutomatically: resumingIDs.contains($0.id))) }
         let summary = Self.summary(of: progress)
         if progress.contains(where: { $0.1.isWaitable }) {
-            return .success("Waiting for your child tasks. You will be woken with the next outcome.\n\(summary)")
+            return .success("Waiting for your child tasks. You will be woken with the next outcome or progress update.\n\(summary)")
         }
         if progress.allSatisfy({ $0.1 == .finished }) {
             return .failure("Nothing to wait for — every child task has finished:\n\(summary)\nUse `get_task_details` for a child's full result.")

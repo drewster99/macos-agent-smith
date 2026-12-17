@@ -1,16 +1,20 @@
 import Foundation
 
-/// Brown tool: sends a progress update to Smith about the current task.
+/// Brown tool: sends a progress update about the current task to the agent that started it — the
+/// worker of the task that created it while that task is coordinating, otherwise Smith (user decision
+/// 2026-12-11). The routing decision is `CoordinatorTaskBriefing.route`, taken by the store in the
+/// same write that records the update.
 public struct TaskUpdateTool: AgentTool {
-    /// Re-arms Brown's silence nudge — Smith has just heard from it.
+    /// Re-arms Brown's silence nudge — its supervisor has just heard from it.
     public var successEffects: Set<ToolEffect> { [.reportedTaskProgress] }
 
     public let name = "task_update"
     public let toolDescription = """
-        Send a progress update to Smith about your current task. No status change occurs. \
-        Optionally attach files via `attachment_ids` (IDs of attachments already known to \
-        the task or session) or `attachment_paths` (local file paths you want to include — \
-        each is read, persisted into the per-session attachments dir, and forwarded to Smith).
+        Send a progress update about your current task. It goes to Smith — or, if your task is a \
+        child task, to the worker of the task that created it. No status change occurs. Optionally \
+        attach files via `attachment_ids` (IDs of attachments already known to the task or session) \
+        or `attachment_paths` (local file paths you want to include — each is read, persisted into \
+        the per-session attachments dir, and forwarded with the update).
         """
 
     public let parameters: [String: AnyCodable] = [
@@ -23,12 +27,12 @@ public struct TaskUpdateTool: AgentTool {
             "attachment_ids": .dictionary([
                 "type": .string("array"),
                 "items": .dictionary(["type": .string("string")]),
-                "description": .string("Optional UUID strings of existing attachments to forward with the update. Use when relaying an attachment Smith already knows about (the task's description attachments or a prior update's attachments).")
+                "description": .string("Optional UUID strings of existing attachments to forward with the update. Use when relaying an attachment already known to the task (the task's description attachments or a prior update's attachments).")
             ]),
             "attachment_paths": .dictionary([
                 "type": .string("array"),
                 "items": .dictionary(["type": .string("string")]),
-                "description": .string("Optional local file paths to read and attach. Each path is loaded, persisted under the per-session attachments directory, and surfaced to Smith. Use for screenshots, generated artifacts, or output files produced during the task.")
+                "description": .string("Optional local file paths to read and attach. Each path is loaded, persisted under the per-session attachments directory, and forwarded with the update. Use for screenshots, generated artifacts, or output files produced during the task.")
             ])
         ]),
         "required": .array([.string("message")])
@@ -55,38 +59,62 @@ public struct TaskUpdateTool: AgentTool {
         }
         let attachments = resolution.attachments
 
-        // Persist on the task so it survives restarts.
-        await context.taskStore.addUpdate(id: task.id, message: message, attachments: attachments)
-
-        guard let smithID = await context.agentIDForRole(.smith) else {
-            return .failure("Agent Smith is not available.")
+        // Persisted on the task so it survives restarts; the store decides the recipient in the
+        // same write, and for a coordinator records the delivery it owes.
+        guard let recorded = await context.taskStore.addWorkerUpdate(taskID: task.id, message: message, attachments: attachments) else {
+            return .failure("Your task \"\(task.title)\" is no longer in the task list, so the update could not be recorded.")
         }
 
-        // Post Brown's update as clean content — no system guidance embedded in it,
-        // so Brown cannot craft text that manipulates the guidance via prompt injection.
-        await context.post(ChannelMessage(
-            sender: .agent(context.agentRole),
-            recipientID: smithID,
-            recipient: .agent(.smith),
-            content: "Task update for '\(task.title)': \(message)",
-            attachments: attachments,
-            metadata: ["messageKind": .kind(.taskUpdate)]
-        ))
+        let recipientName: String
+        switch recorded.recipient {
+        case .coordinatorWorker:
+            // The coordinator gets the update through the notification broker (queued by the
+            // store write above). This row is for the user only — no agent consumes it.
+            var metadata: [String: AnyCodable] = ["messageKind": .kind(.taskUpdate)]
+            ChannelMessage.stampingTranscriptOnly(into: &metadata)
+            let destination = recorded.coordinatorTitle.map { " (to the task that created it, \"\($0)\")" } ?? " (to the task that created it)"
+            await context.post(ChannelMessage(
+                sender: .agent(context.agentRole),
+                content: "Task update for '\(task.title)'\(destination): \(message)",
+                attachments: attachments,
+                metadata: metadata,
+                taskID: task.id
+            ))
+            recipientName = "the task that created this one"
 
-        // Post guidance as a separate system message so it cannot be influenced by Brown's text.
-        await context.post(ChannelMessage(
-            sender: .system,
-            recipientID: smithID,
-            recipient: .agent(.smith),
-            content: "Scrutinize Brown's task update above CAREFULLY in the context of the user's intent AND the task description and details. Make sure Brown is on track and hasn't veered off course. Offer assistance or helpful suggestions if Brown appears to NEED it. DO NOT REPLY if do not have MEANINGFUL input to add. The user ALREADY SEES Brown's task update directly in the channel — DO NOT repeat, summarize, paraphrase, or relay Brown's update to the user via message_user. Doing so is duplicative noise.",
-            metadata: ["messageKind": .kind(.taskUpdateGuidance)]
-        ))
+        case .smith:
+            guard let smithID = await context.agentIDForRole(.smith) else {
+                return .failure("Agent Smith is not available.")
+            }
+            // Post Brown's update as clean content — no system guidance embedded in it,
+            // so Brown cannot craft text that manipulates the guidance via prompt injection.
+            await context.post(ChannelMessage(
+                sender: .agent(context.agentRole),
+                recipientID: smithID,
+                recipient: .agent(.smith),
+                content: "Task update for '\(task.title)': \(message)",
+                attachments: attachments,
+                metadata: ["messageKind": .kind(.taskUpdate)],
+                taskID: task.id
+            ))
+
+            // Post guidance as a separate system message so it cannot be influenced by Brown's text.
+            await context.post(ChannelMessage(
+                sender: .system,
+                recipientID: smithID,
+                recipient: .agent(.smith),
+                content: "Scrutinize Brown's task update above CAREFULLY in the context of the user's intent AND the task description and details. Make sure Brown is on track and hasn't veered off course. Offer assistance or helpful suggestions if Brown appears to NEED it. DO NOT REPLY if do not have MEANINGFUL input to add. The user ALREADY SEES Brown's task update directly in the channel — DO NOT repeat, summarize, paraphrase, or relay Brown's update to the user via message_user. Doing so is duplicative noise.",
+                metadata: ["messageKind": .kind(.taskUpdateGuidance)],
+                taskID: task.id
+            ))
+            recipientName = "Agent Smith"
+        }
 
         if attachments.isEmpty {
-            return .success("Update sent to Agent Smith.")
+            return .success("Update sent to \(recipientName).")
         }
         let names = attachments.map { $0.filename }.joined(separator: ", ")
-        return .success("Update sent to Agent Smith with \(attachments.count) attachment(s): \(names)")
+        return .success("Update sent to \(recipientName) with \(attachments.count) attachment(s): \(names)")
     }
 
     /// Resolves both `attachment_ids` (existing) and `attachment_paths` (new local files)

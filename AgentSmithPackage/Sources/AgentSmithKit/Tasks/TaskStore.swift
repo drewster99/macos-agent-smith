@@ -422,6 +422,8 @@ public actor TaskStore {
     /// consumer delivers a record only once that mutation is durable. In memory only: a record read
     /// back from disk is durable by definition.
     private var effectDurabilitySeq: [String: UInt64] = [:]
+    /// The same, for each pending update delivery (`AgentTask.pendingUpdateDeliveries`), by update id.
+    private var updateDeliveryDurabilitySeq: [UUID: UInt64] = [:]
     /// Tickets for effects written `held`, with the watchdog that releases a forgotten one.
     private var heldEffectTickets: [TransitionEffectTicket: Task<Void, Never>] = [:]
     /// How long a held effect may wait for its writer's `releaseEffects` before the store releases
@@ -551,6 +553,62 @@ public actor TaskStore {
         didMutate()
     }
 
+    /// Records a worker's `task_update` on its task and decides, in the SAME write, who is told
+    /// (`CoordinatorTaskBriefing.route`): for a child of a coordinating task, the obligation to
+    /// deliver it to the coordinator's worker is written with the update
+    /// (`AgentTask.pendingUpdateDeliveries`), so a crash can lose neither without the other; the
+    /// runtime's effect consumer hands it to the broker once durable. Smith-bound updates are the
+    /// caller's to post, as before. Nil when the task is not in this session's active store.
+    public func addWorkerUpdate(taskID: UUID, message: String, attachments: [Attachment]) async -> RecordedWorkerUpdate? {
+        await withTaskLock(taskID) { () async -> RecordedWorkerUpdate? in
+            guard var task = tasks[taskID] else { return nil }
+            let updateID = UUID()
+            let update = AgentTask.TaskUpdate(id: updateID, message: message, attachments: attachments)
+            let coordinator = task.coordinatorTaskID.flatMap { tasks[$0] }
+            let recipient = CoordinatorTaskBriefing.route(for: task, coordinator: coordinator)
+            task.updates.append(update)
+            task.updatedAt = Date()
+            var coordinatorTitle: String?
+            if case .coordinatorWorker(let coordinatorTaskID) = recipient {
+                task.pendingUpdateDeliveries.append(PendingTaskUpdateDelivery(updateID: updateID, coordinatorTaskID: coordinatorTaskID))
+                coordinatorTitle = coordinator?.title
+            }
+            tasks[taskID] = task
+            didMutate()
+            if case .coordinatorWorker = recipient {
+                updateDeliveryDurabilitySeq[updateID] = mutationSeq
+                emit(.effectsReady)
+            }
+            return RecordedWorkerUpdate(update: update, updateID: updateID, recipient: recipient, coordinatorTitle: coordinatorTitle)
+        }
+    }
+
+    /// Every pending update delivery in this store, oldest update first.
+    public func readyUpdateDeliveries() -> [ReadyTaskUpdateDelivery] {
+        tasks.values
+            .flatMap { task in
+                task.pendingUpdateDeliveries.map {
+                    ReadyTaskUpdateDelivery(child: task, delivery: $0, durableThrough: updateDeliveryDurabilitySeq[$0.updateID] ?? 0)
+                }
+            }
+            .sorted { lhs, rhs in
+                let lhsDate = lhs.child.updates.first { $0.id == lhs.delivery.updateID }?.date ?? .distantPast
+                let rhsDate = rhs.child.updates.first { $0.id == rhs.delivery.updateID }?.date ?? .distantPast
+                if lhsDate != rhsDate { return lhsDate < rhsDate }
+                return lhs.delivery.updateID.uuidString < rhs.delivery.updateID.uuidString
+            }
+    }
+
+    /// Removes a delivered update delivery. A no-op when the task or entry is gone.
+    public func completeUpdateDelivery(taskID: UUID, updateID: UUID) {
+        guard var task = tasks[taskID],
+              let index = task.pendingUpdateDeliveries.firstIndex(where: { $0.updateID == updateID }) else { return }
+        task.pendingUpdateDeliveries.remove(at: index)
+        tasks[taskID] = task
+        updateDeliveryDurabilitySeq[updateID] = nil
+        didMutate()
+    }
+
     /// At launch no writer survives to release a held effect: release them all. Returns whether
     /// anything changed.
     private func releaseEffectsHeldAcrossLaunch() -> Bool {
@@ -579,15 +637,19 @@ public actor TaskStore {
     /// Pure: the caller forgets the dropped records' durability tracking (`forgetEffects(of:)`) only
     /// once the move has succeeded — a failed move leaves the task active with its effects, which
     /// must still wait for disk.
+    /// Undelivered child updates go the same way: the coordinator, if still coordinating, gets a
+    /// departure note for an unfinished child instead.
     private func droppingPendingEffects(_ task: AgentTask) -> AgentTask {
-        guard !task.pendingEffects.isEmpty else { return task }
+        guard !task.pendingEffects.isEmpty || !task.pendingUpdateDeliveries.isEmpty else { return task }
         var stripped = task
         stripped.pendingEffects.removeAll()
+        stripped.pendingUpdateDeliveries.removeAll()
         return stripped
     }
 
     private func forgetEffects(of task: AgentTask) {
         for record in task.pendingEffects { effectDurabilitySeq[record.id] = nil }
+        for delivery in task.pendingUpdateDeliveries { updateDeliveryDurabilitySeq[delivery.updateID] = nil }
     }
 
     /// Reports a child leaving the active list to its coordinator's runtime, when the coordinator is
@@ -1119,6 +1181,7 @@ public actor TaskStore {
         // belong to the task that continues.
         historicalRun.watches = []
         historicalRun.pendingEffects = []
+        historicalRun.pendingUpdateDeliveries = []
         historicalRun.startHolds = []
         historicalRun.updatedAt = Date()
         tasks[historicalRun.id] = historicalRun
@@ -1145,6 +1208,7 @@ public actor TaskStore {
         task.startHolds.removeAll()
         forgetEffects(of: task)
         task.pendingEffects.removeAll()
+        task.pendingUpdateDeliveries.removeAll()
         // A template is nobody's child; a preserved copy of its prior run keeps the link as history.
         task.coordinatorTaskID = nil
         return cancelled
@@ -3585,8 +3649,9 @@ public actor TaskStore {
         // restored may have come from a store whose last write had not landed.
         for task in persistedTasks {
             for record in task.pendingEffects { effectDurabilitySeq[record.id] = mutationSeq }
+            for delivery in task.pendingUpdateDeliveries { updateDeliveryDurabilitySeq[delivery.updateID] = mutationSeq }
         }
-        if persistedTasks.contains(where: { $0.pendingEffects.contains { $0.release == .released } }) {
+        if persistedTasks.contains(where: { $0.pendingEffects.contains { $0.release == .released } || !$0.pendingUpdateDeliveries.isEmpty }) {
             emit(.effectsReady)
         }
     }

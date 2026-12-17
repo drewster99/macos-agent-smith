@@ -123,6 +123,11 @@ Tests:
 
 ## Phase 3 — `task_update` goes to the agent that started the task
 
+Status: IMPLEMENTED 2026-12-16 (`ChildTaskUpdateDelivery`, `TaskStore.addWorkerUpdate`, tests in
+`ChildTaskUpdateRoutingTests`). The obsolete-digest discard in queue cleanup arrives with Phase 5 (no digest
+type exists yet). A child that leaves the active list drops its undelivered updates along with its effects;
+its coordinator gets the departure note instead.
+
 Rule: a child task's updates go to its coordinator's worker while the coordinator is coordinating
 (`AgentTask.isCoordinatingChildren`). `CoordinatorTaskBriefing.route` does not exist (only
 `routingDescription(coordinator:)`); add `route(for:coordinator:)` returning a typed recipient and make

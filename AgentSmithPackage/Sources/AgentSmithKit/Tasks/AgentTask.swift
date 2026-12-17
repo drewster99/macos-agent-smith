@@ -31,6 +31,12 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
     /// Effects of this task's status transitions not yet delivered — recorded in the same write as
     /// the status that caused them (see `TaskEffectRecord`). Empty almost always.
     public var pendingEffects: [TaskEffectRecord] = []
+    /// This child task's worker updates (`task_update`) still owed to its coordinator's worker,
+    /// recorded in the same write as the update itself (`TaskStore.addWorkerUpdate`) and removed once
+    /// the notification broker durably owns the delivery. A status transition's `pendingEffects` are
+    /// keyed by status revision and cannot carry an update, hence a list of its own. Empty almost
+    /// always.
+    public var pendingUpdateDeliveries: [PendingTaskUpdateDelivery] = []
     /// "When this task…" rules (see `TaskWatch`).
     public var watches: [TaskWatch] = []
     /// Holds placed by other tasks' `startTask` watches: this task waits for them (see
@@ -457,6 +463,11 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
 
     /// A single progress update recorded on a task.
     public struct TaskUpdate: Codable, Sendable, Equatable {
+        /// The update's persistent event id: what a delivery of it is keyed by
+        /// (`PendingTaskUpdateDelivery`) and what its notification id derives from, so two identical
+        /// updates stay two deliveries and a resubmission of one dedups. Nil only for updates
+        /// recorded before updates carried an id; nothing is owed on those.
+        public var id: UUID?
         public var date: Date
         public var message: String
         /// Attachments captured with this update. Image attachments are forwarded to
@@ -464,18 +475,20 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
         /// only when `task_update` was called with `attachment_ids` or `attachment_paths`.
         public var attachments: [Attachment]
 
-        public init(date: Date = Date(), message: String, attachments: [Attachment] = []) {
+        public init(id: UUID = UUID(), date: Date = Date(), message: String, attachments: [Attachment] = []) {
+            self.id = id
             self.date = date
             self.message = message
             self.attachments = attachments
         }
 
         private enum CodingKeys: String, CodingKey {
-            case date, message, attachments
+            case id, date, message, attachments
         }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decodeIfPresent(UUID.self, forKey: .id)
             date = try c.decode(Date.self, forKey: .date)
             message = try c.decode(String.self, forKey: .message)
             attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
@@ -483,6 +496,7 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
 
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(id, forKey: .id)
             try c.encode(date, forKey: .date)
             try c.encode(message, forKey: .message)
             if !attachments.isEmpty {
@@ -750,7 +764,7 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
     /// that every stored property has a case: a defaulted property with no case is silently never
     /// persisted, and a round-trip test stays green because it decodes back to the same default.
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case id, title, description, status, disposition, assigneeIDs, result, commentary, createdAt, updatedAt, startedAt, completedAt, updates, acknowledgmentCount, lastBrownContext, summary, relevantMemories, relevantPriorTasks, scheduledRunAt, lastEditedAt, descriptionAttachments, resultAttachments, resultItems, approvedTools, userToolOverrides, helpRequest, validationBlockedReason, requiresUserAcceptance, awaitingReviewReason, awaitingReviewParkedAt, acceptanceCriteria, steps, validation, isTemplate, parentTaskID, coordinatorTaskID, clonedFromWorkerAuthoredTaskID, sessionID, templateInputDefinitions, templateInstanceTitleTemplate, templateInputValues, requiredCapabilities, preconditions, preconditionFailure, childTasksCreated, pendingWorkerMessages, statusRevision, pendingEffects, watches, startHolds
+        case id, title, description, status, disposition, assigneeIDs, result, commentary, createdAt, updatedAt, startedAt, completedAt, updates, acknowledgmentCount, lastBrownContext, summary, relevantMemories, relevantPriorTasks, scheduledRunAt, lastEditedAt, descriptionAttachments, resultAttachments, resultItems, approvedTools, userToolOverrides, helpRequest, validationBlockedReason, requiresUserAcceptance, awaitingReviewReason, awaitingReviewParkedAt, acceptanceCriteria, steps, validation, isTemplate, parentTaskID, coordinatorTaskID, clonedFromWorkerAuthoredTaskID, sessionID, templateInputDefinitions, templateInstanceTitleTemplate, templateInputValues, requiredCapabilities, preconditions, preconditionFailure, childTasksCreated, pendingWorkerMessages, statusRevision, pendingEffects, pendingUpdateDeliveries, watches, startHolds
     }
 
     public init(from decoder: Decoder) throws {
@@ -761,6 +775,7 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
         status = try c.decode(Status.self, forKey: .status)
         statusRevision = try c.decodeIfPresent(Int.self, forKey: .statusRevision) ?? 0
         pendingEffects = try c.decodeIfPresent([TaskEffectRecord].self, forKey: .pendingEffects) ?? []
+        pendingUpdateDeliveries = try c.decodeIfPresent([PendingTaskUpdateDelivery].self, forKey: .pendingUpdateDeliveries) ?? []
         watches = try c.decodeIfPresent([TaskWatch].self, forKey: .watches) ?? []
         startHolds = try c.decodeIfPresent([TaskStartHold].self, forKey: .startHolds) ?? []
         disposition = try c.decodeIfPresent(TaskDisposition.self, forKey: .disposition) ?? .active
@@ -818,6 +833,9 @@ public struct AgentTask: Identifiable, Codable, Sendable, Equatable {
         }
         if !pendingEffects.isEmpty {
             try c.encode(pendingEffects, forKey: .pendingEffects)
+        }
+        if !pendingUpdateDeliveries.isEmpty {
+            try c.encode(pendingUpdateDeliveries, forKey: .pendingUpdateDeliveries)
         }
         if !watches.isEmpty {
             try c.encode(watches, forKey: .watches)

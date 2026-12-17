@@ -1892,6 +1892,7 @@ public actor OrchestrationRuntime {
         await broker.registerHandler(type: KnownNotificationType.taskBriefing.rawValue, TaskBriefingNotificationHandler())
         await broker.registerHandler(type: KnownNotificationType.taskWatch.rawValue, TaskWatchNotificationHandler())
         await broker.registerHandler(type: KnownNotificationType.coordinatorBriefing.rawValue, CoordinatorBriefingNotificationHandler())
+        await broker.registerHandler(type: KnownNotificationType.childTaskUpdate.rawValue, ChildTaskUpdateNotificationHandler())
         // Every first-party type must have a handler before anything can fire: an unhandled type is
         // dropped on arrival, which would silently lose every notification of that type.
         let unhandled = await broker.typesMissingHandlers(KnownNotificationType.allCases.map(\.rawValue))
@@ -2312,8 +2313,23 @@ public actor OrchestrationRuntime {
     /// effect must not outrun the status it describes — and a retry is scheduled. Delivery is
     /// idempotent: the broker id is the effect's deterministic id, so a crash between submitting
     /// and removing re-submits a duplicate the broker recognizes.
+    ///
+    /// Child updates owed to a coordinator (`AgentTask.pendingUpdateDeliveries`) go first: an update
+    /// is always written before the status change that ends its worker's run, so this keeps a
+    /// coordinator reading its child's last update before the child's outcome.
     private func deliverReadyTaskEffects() async {
         let broker = await ensureNotificationBroker()
+        for ready in await taskStore.readyUpdateDeliveries() {
+            guard await taskStore.awaitDurable(through: ready.durableThrough) else {
+                scheduleTaskEffectRetry()
+                return
+            }
+            if await deliverChildTaskUpdate(ready, via: broker) {
+                await taskStore.completeUpdateDelivery(taskID: ready.child.id, updateID: ready.delivery.updateID)
+            } else {
+                scheduleTaskEffectRetry()
+            }
+        }
         for ready in await taskStore.readyEffects() {
             guard await taskStore.awaitDurable(through: ready.durableThrough) else {
                 scheduleTaskEffectRetry()
@@ -2380,9 +2396,11 @@ public actor OrchestrationRuntime {
             smithNote = SmithTaskBriefing.note(for: record.transition, task: child)
         }
         if await taskStore.task(id: coordinatorID)?.isCoordinatingChildren == true {
-            return await broker.submit(CoordinatorBriefingDelivery.outcomeNotification(
+            guard await broker.submit(CoordinatorBriefingDelivery.outcomeNotification(
                 for: record, coordinatorTaskID: coordinatorID, note: note, smithNote: smithNote
-            ))
+            )) else { return false }
+            await rerouteIfCoordinatorEndedDuringEnqueue(coordinatorID)
+            return true
         }
         guard let smithNote else { return true }
         let transition = record.transition
@@ -2392,6 +2410,40 @@ public actor OrchestrationRuntime {
             title: "Task \(transition.to.displayName)",
             smithNote: smithNote
         ))
+    }
+
+    /// Hands one child `task_update` to the broker (`ChildTaskUpdateDelivery`): queued durably for
+    /// `.taskWorker(coordinator)` while the coordinator is coordinating, else — it ended after the
+    /// update was recorded — to Smith, under the id a reroute would use, so the two dedup. Returns
+    /// whether nothing more is owed on it.
+    private func deliverChildTaskUpdate(_ ready: ReadyTaskUpdateDelivery, via broker: NotificationBroker) async -> Bool {
+        let child = ready.child
+        let updateID = ready.delivery.updateID
+        guard let update = child.updates.first(where: { $0.id == updateID }) else {
+            // The entry is written in the same mutation as the update, so this is a store bug;
+            // nothing can be delivered for it, and keeping it would retry forever.
+            stopLogger.fault("Pending update delivery \(updateID.uuidString, privacy: .public) on task \(child.id.uuidString, privacy: .public) names no update")
+            assertionFailure("Pending update delivery names no update")
+            return true
+        }
+        let coordinatorID = ready.delivery.coordinatorTaskID
+        guard await taskStore.task(id: coordinatorID)?.isCoordinatingChildren == true else {
+            return await broker.submit(ChildTaskUpdateDelivery.smithNotification(update: update, updateID: updateID, child: child))
+        }
+        guard await broker.submit(ChildTaskUpdateDelivery.coordinatorNotification(
+            update: update, updateID: updateID, child: child, coordinatorTaskID: coordinatorID
+        )) else { return false }
+        await rerouteIfCoordinatorEndedDuringEnqueue(coordinatorID)
+        return true
+    }
+
+    /// The coordinator was coordinating when the caller checked, but the submit suspended: if it
+    /// stopped coordinating meanwhile, its queue cleanup may already have run, before this note was
+    /// queued. Re-check now and run the cleanup again (it is idempotent), so the note cannot be
+    /// stranded in a queue no worker will drain.
+    private func rerouteIfCoordinatorEndedDuringEnqueue(_ coordinatorID: UUID) async {
+        guard await taskStore.task(id: coordinatorID)?.isCoordinatingChildren != true else { return }
+        await rerouteCoordinatorBriefings(ofTaskNoLongerCoordinating: coordinatorID)
     }
 
     /// A child left the active list while its coordinator was coordinating: deliver the outcomes the
@@ -2416,14 +2468,15 @@ public actor OrchestrationRuntime {
     /// first — the event is history, and a coordinator retried since keeps its queue. A note its
     /// worker was already handed (leased) is not copied to Smith: the coordinator had it. Smith's
     /// copy is submitted BEFORE the original is reclaimed, so a crash in between leaves the original
-    /// for the next sweep, whose copy dedups.
+    /// for the next sweep, whose copy dedups. What Smith is owed depends on the note's type
+    /// (`smithCopy(ofUnreadCoordinatorNote:)`).
     private func rerouteCoordinatorBriefings(ofTaskNoLongerCoordinating taskID: UUID) async {
         if await taskStore.task(id: taskID)?.isCoordinatingChildren == true { return }
         let broker = await ensureNotificationBroker()
         var reclaimable: Set<NotificationID> = []
         for (queued, isLeased) in await broker.queuedDeliveries(for: .taskWorker(taskID: taskID)) {
             do {
-                if !isLeased, let toSmith = try CoordinatorBriefingDelivery.smithFallback(rerouting: queued.notification) {
+                if !isLeased, let toSmith = try Self.smithCopy(ofUnreadCoordinatorNote: queued.notification) {
                     // Not durable yet: keep the original for the next sweep.
                     guard await broker.submit(toSmith) else { continue }
                 }
@@ -2435,6 +2488,25 @@ public actor OrchestrationRuntime {
         }
         guard !reclaimable.isEmpty else { return }
         await broker.reclaimQueued(reclaimable, reason: "the coordinating task finished or left the active list")
+    }
+
+    /// What Smith is owed for a note its coordinator will never read, by the note's type: an outcome
+    /// briefing → Smith's own note when the coordinator's replaced it (`CoordinatorBriefingDelivery`);
+    /// a child's progress update → the update itself, rendered for Smith (`ChildTaskUpdateDelivery`).
+    /// Nil when Smith is owed nothing. Throws for a type a task worker's queue never holds, or a
+    /// malformed note.
+    static func smithCopy(ofUnreadCoordinatorNote notification: AgentNotification) throws -> AgentNotification? {
+        guard let type = KnownNotificationType(rawValue: notification.payload.type) else {
+            throw NotificationHandlerError("unknown notification type in a task worker's queue: \(notification.payload.type)")
+        }
+        switch type {
+        case .coordinatorBriefing:
+            return try CoordinatorBriefingDelivery.smithFallback(rerouting: notification)
+        case .childTaskUpdate:
+            return try ChildTaskUpdateDelivery.smithReroute(of: notification)
+        case .taskAction, .taskSummary, .reminder, .userMessage, .taskBriefing, .taskWatch:
+            throw NotificationHandlerError("\(type.rawValue) is never queued for a task worker")
+        }
     }
 
     /// The cold-boot sweep of `rerouteCoordinatorBriefings` over every task with a queue.
@@ -6611,6 +6683,9 @@ public actor OrchestrationRuntime {
     }
 
     static func smithAcceptsMessage(_ message: ChannelMessage) -> Bool {
+        // A row for the user alone (a coordinated child's `task_update`, delivered to its
+        // coordinator through the broker): no agent takes it in.
+        if message.isTranscriptOnly { return false }
         // Drop Smith's own outgoing messages — they are published to the channel and would
         // immediately re-wake Smith, producing an infinite loop of repeated messages.
         if case .agent(let role) = message.sender, role == .smith {
@@ -7140,7 +7215,9 @@ Message:
                 } else if msg.toolName != nil {
                     // tool_output — already accounted for via tool_request, skip.
                 } else if let kind = msg.kind {
-                    if kind == .taskUpdate {
+                    // A coordinated child's update goes to its coordinator, not Smith; the row is
+                    // for the user (`isTranscriptOnly`), so the digest does not relay it either.
+                    if kind == .taskUpdate, !msg.isTranscriptOnly {
                         taskUpdateCount += 1
                         lastUpdate = msg.content
                         lastUpdateAt = msg.timestamp

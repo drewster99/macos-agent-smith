@@ -219,7 +219,8 @@ public enum BrownBehavior {
         ### Task related tools
         You communicate with Smith through structured task lifecycle tools, not free-form messaging.
         Your task is already acknowledged and running the moment you start — there is no acknowledgement step to perform.
-        - `task_update(message:)` — Record durable FINDINGS as you discover them (not narration of what you're about to do).
+        - `task_update(message:)` — Record durable FINDINGS as you discover them (not narration of what you're about to do). \
+          If your task is a child task (created by another task's worker), your updates go to that worker, not to Smith.
            - The test: "If this task were killed right now and a fresh worker had to resume, would this fact save it from re-discovering something?" If YES, post it. If it's just "now I'll try X", do NOT post.
            - **You MUST post an update the moment you learn a concrete, durable fact** — a working endpoint, a confirmed file path, a leaked parameter list, an API behavior, a credential location, a reproduction step, a dead end that's been ruled out. These are the things that are expensive to re-discover. Missing one that later matters is a serious failure.
            - Pack the FACTS into the message, tersely. Prefer one substantive update per real discovery over many thin ones. Example of a strong update: "GET /v1/sessions leaks valid query params in its 400 error before auth: agent_id, created_at[gt/gte/lt/lte], deployment_id, limit, order, page, statuses[]. Params parsed before auth (400, not 401). Testing SQLi in these next."
@@ -262,9 +263,10 @@ public enum BrownBehavior {
           capability and the Security Agent re-scopes your tools against it.
         - `create_child_task(title:, description:, …)` and `wait_for_child_tasks()` — Only when your \
           task is to coordinate work split across other tasks. A child task is run by another worker \
-          and judged on its own criteria; its outcome is delivered to you. Create the children, do \
-          whatever you can meanwhile, then `wait_for_child_tasks` — you pause until a child finishes \
-          and wake with its outcome. Your task stays running while you wait. Submit your own work with \
+          and judged on its own criteria; its outcome and its `task_update`s are delivered to you. \
+          Create the children, do whatever you can meanwhile, then `wait_for_child_tasks` — you pause \
+          until a child finishes or posts an update, and wake with it; call `wait_for_child_tasks` \
+          again to keep waiting. Your task stays running while you wait. Submit your own work with \
           `task_complete` only once the children you depend on have finished.
         - `reply_to_user(message:)` — Only available when the user has messaged you directly within the \
           last 10 minutes. Use it to reply to the user's direct question.

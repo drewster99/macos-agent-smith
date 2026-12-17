@@ -131,15 +131,42 @@ public enum CoordinatorTaskBriefing {
             """
     }
 
-    /// Where a child's outcome goes NOW, for `get_task_details`: to its coordinator's worker while
-    /// the coordinating task is open (`AgentTask.isCoordinatingChildren`), else to Smith as for any
-    /// task. `coordinator` is nil when the coordinating task no longer exists.
+    /// Who is told about a task's progress and outcome NOW — the one routing decision, asked by
+    /// `task_update` (through `TaskStore.addWorkerUpdate`, in the same write as the update) and by
+    /// `routingDescription`: the worker of the task that created it while that task is coordinating
+    /// (`AgentTask.isCoordinatingChildren`), otherwise — a top-level task, or a child whose
+    /// coordinator has ended or no longer exists — Smith (user decision 2026-12-11: "whichever agent
+    /// started the task"). `coordinator` is the task `task.coordinatorTaskID` names, or nil when there
+    /// is none or it can no longer be found.
+    public static func route(for task: AgentTask, coordinator: AgentTask?) -> TaskNoticeRecipient {
+        guard let coordinatorID = task.coordinatorTaskID else { return .smith }
+        guard let coordinator else { return .smith }
+        guard coordinator.id == coordinatorID else {
+            // A caller passed some other task: a bug, and the safe destination is the one that
+            // always exists.
+            assertionFailure("route(for:coordinator:) got task \(coordinator.id) as the coordinator of \(task.id), whose coordinator is \(coordinatorID)")
+            return .smith
+        }
+        return route(viaCoordinator: coordinator)
+    }
+
+    /// The decision behind `route(for:coordinator:)` for a task known to be a child of `coordinator`.
+    private static func route(viaCoordinator coordinator: AgentTask?) -> TaskNoticeRecipient {
+        guard let coordinator, coordinator.isCoordinatingChildren else { return .smith }
+        return .coordinatorWorker(coordinatorTaskID: coordinator.id)
+    }
+
+    /// Where a child's outcome and updates go NOW, for `get_task_details` — `route`'s decision in
+    /// words. `coordinator` is nil when the coordinating task no longer exists.
     public static func routingDescription(coordinator: AgentTask?) -> String {
         guard let coordinator else {
             return "its coordinating task no longer exists, so it is an ordinary task and its outcome goes to Smith"
         }
-        if coordinator.isCoordinatingChildren {
-            return "while that task is open, its outcome is reported to that task's worker, not to Smith"
+        switch route(viaCoordinator: coordinator) {
+        case .coordinatorWorker:
+            return "while that task is open, its outcome and progress updates are reported to that task's worker, not to Smith"
+        case .smith:
+            break
         }
         let state = coordinator.disposition == .active
             ? coordinator.status.displayName.lowercased()
@@ -154,4 +181,13 @@ public enum CoordinatorTaskBriefing {
         guard result.count > resultExcerptLimit else { return "\n\nResult:\n\(result)\n" }
         return "\n\nResult (first \(resultExcerptLimit) of \(result.count) characters):\n\(result.prefix(resultExcerptLimit))\n"
     }
+}
+
+/// Which agent is told about a task's progress (`CoordinatorTaskBriefing.route(for:coordinator:)`).
+public enum TaskNoticeRecipient: Sendable, Equatable {
+    /// Smith, the orchestrator — every top-level task, and a child whose coordinator stopped
+    /// coordinating.
+    case smith
+    /// The worker running the task that created this one, while that task is coordinating.
+    case coordinatorWorker(coordinatorTaskID: UUID)
 }

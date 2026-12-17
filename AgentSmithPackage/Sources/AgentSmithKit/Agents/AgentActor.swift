@@ -1409,6 +1409,10 @@ public actor AgentActor {
     @discardableResult
     private func ingestChannelMessage(_ message: ChannelMessage) -> Bool {
         guard isRunning else { return false }
+        // A row posted for the user alone (a coordinated child's `task_update`): its agent receives
+        // it through the notification broker, which respects the pre-briefing and handoff parks this
+        // path would bypass. Rejected before anything else, for every agent.
+        if message.isTranscriptOnly { return false }
 
         if let recipientID = message.recipientID {
             // Private message — only the intended recipient receives it.
@@ -4025,16 +4029,30 @@ public actor AgentActor {
     /// A worker takes its queue only when `workerTakesQueuedNotifications` says so, and a note about
     /// its children is what a worker waiting on them was waiting for: it un-parks. A no-op for agents
     /// without a drain source wired.
+    ///
+    /// A note that carries attachments (a child task's update, `ChildTaskUpdateDelivery`) has them
+    /// assembled here, for THIS agent's model — images and documents only where it can read them,
+    /// a reference line for every one — as the channel path does for a message. All the notes of one
+    /// drain become one user turn, merged into a preceding user turn if there is one.
     private func drainQueuedNotifications() async {
         guard let drainNotifications else { return }
         let isWorker = configuration.role == .brown
         if isWorker, !Self.workerTakesQueuedNotifications(hasCompletedLLMTurn: hasCompletedLLMTurn, park: park) { return }
         let deliveries = await drainNotifications()
         guard !deliveries.isEmpty else { return }
+        var notes: [NotificationTurnNote] = []
         for delivery in deliveries {
-            conversationHistory.append(.user(delivery.text))
-            notificationsAwaitingAcknowledgement.append(delivery.notification.id)
+            notes.append(await resolveAttachments(of: delivery))
         }
+        // Everything below is synchronous: the history is read and written in one actor step.
+        let turn = Self.assembleNotificationTurn(
+            notes,
+            modelSupportsVision: configuration.supportsVision,
+            modelSupportsDocuments: configuration.supportsDocuments,
+            urlProvider: toolContext.attachmentURLProvider
+        )
+        appendUserTurnMergingWithPrevious(text: turn.text, images: turn.images, documents: turn.documents)
+        notificationsAwaitingAcknowledgement.append(contentsOf: deliveries.map(\.notification.id))
         hasUnprocessedInput = true
         // `park` is written only by this run loop, so the suspension above can't have changed it.
         if isWorker {
@@ -4048,6 +4066,66 @@ public actor AgentActor {
             }
         }
         pushLiveContext()
+    }
+
+    /// One drained note with the attachments its payload names, resolved for assembly.
+    struct NotificationTurnNote: Sendable {
+        let text: String
+        let attachments: [Attachment]
+        /// Attachment ids the registry could not load, or a payload whose list could not be read —
+        /// said in the note rather than dropped.
+        let attachmentProblems: [String]
+    }
+
+    /// Looks up the attachments a drained note names (`ChildTaskUpdateDelivery.attachmentIDs`).
+    private func resolveAttachments(of delivery: QueuedDelivery) async -> NotificationTurnNote {
+        let ids: [UUID]
+        do {
+            guard let named = try ChildTaskUpdateDelivery.attachmentIDs(in: delivery.notification), !named.isEmpty else {
+                return NotificationTurnNote(text: delivery.text, attachments: [], attachmentProblems: [])
+            }
+            ids = named
+        } catch {
+            // The handler validated the payload before queuing it, so this is a bug; the note is
+            // still delivered, and says its attachments are missing.
+            Self.agentLogger.fault("Queued notification \(delivery.notification.id.description, privacy: .public) has an unreadable attachment list: \(String(describing: error), privacy: .public)")
+            return NotificationTurnNote(text: delivery.text, attachments: [], attachmentProblems: ["The attachment list sent with this update could not be read."])
+        }
+        let outcome = await toolContext.resolveAttachments(ids.map(\.uuidString))
+        let problems = outcome.rejected.map { "Attachment \($0) sent with this update could not be loaded." }
+        return NotificationTurnNote(text: delivery.text, attachments: outcome.resolved, attachmentProblems: problems)
+    }
+
+    /// Builds the one user turn for a drain's notes: each note's text followed by its attachments'
+    /// reference lines (`AttachmentInjection.assemble`, gated on the model's vision and document
+    /// support) and any attachment problems; image and document blocks are collected for the turn.
+    static func assembleNotificationTurn(
+        _ notes: [NotificationTurnNote],
+        modelSupportsVision: Bool,
+        modelSupportsDocuments: Bool,
+        urlProvider: (UUID, String) -> URL?
+    ) -> (text: String, images: [LLMImageContent], documents: [LLMDocumentContent]) {
+        var parts: [String] = []
+        var images: [LLMImageContent] = []
+        var documents: [LLMDocumentContent] = []
+        for note in notes {
+            var lines = [note.text]
+            if !note.attachments.isEmpty {
+                let assembled = AttachmentInjection.assemble(
+                    note.attachments,
+                    modelSupportsVision: modelSupportsVision,
+                    modelSupportsDocuments: modelSupportsDocuments,
+                    urlProvider: urlProvider
+                )
+                images.append(contentsOf: assembled.images)
+                documents.append(contentsOf: assembled.documents)
+                lines.append("Attachments sent with this update:")
+                lines.append(contentsOf: assembled.referenceLines)
+            }
+            lines.append(contentsOf: note.attachmentProblems)
+            parts.append(lines.joined(separator: "\n"))
+        }
+        return (parts.joined(separator: "\n\n"), images, documents)
     }
 
     /// Whether a worker may take its queued notifications now: only after its briefing turn (the
@@ -4392,22 +4470,25 @@ public actor AgentActor {
         }
 
         let combinedText = allTextParts.joined(separator: "\n\n")
+        appendUserTurnMergingWithPrevious(text: combinedText, images: allImages, documents: allDocuments)
+        pushLiveContext()
+    }
 
-        // If the last history entry is already a user message (e.g. a prior LLM call failed
-        // before producing an assistant response), merge into it to maintain the strict
-        // user/assistant alternation that some model APIs require.
+    /// Appends a user turn to the history — or, when the last history entry is already a user text
+    /// message (e.g. a prior LLM call failed before producing an assistant response, or another
+    /// drain ran first this iteration), merges into it, to keep the strict user/assistant alternation
+    /// some model APIs require. Images and documents of both are kept.
+    private func appendUserTurnMergingWithPrevious(text: String, images: [LLMImageContent], documents: [LLMDocumentContent]) {
         if let lastIndex = conversationHistory.indices.last,
            conversationHistory[lastIndex].role == .user,
            case .text(let existingText) = conversationHistory[lastIndex].content {
-            let merged = existingText + "\n\n" + combinedText
-            // Combine images + documents from both the existing message and the new ones.
-            let mergedImages = (conversationHistory[lastIndex].images ?? []) + allImages
-            let mergedDocuments = (conversationHistory[lastIndex].documents ?? []) + allDocuments
+            let merged = existingText + "\n\n" + text
+            let mergedImages = (conversationHistory[lastIndex].images ?? []) + images
+            let mergedDocuments = (conversationHistory[lastIndex].documents ?? []) + documents
             conversationHistory[lastIndex] = Self.makeUserMessage(merged, images: mergedImages, documents: mergedDocuments)
         } else {
-            conversationHistory.append(Self.makeUserMessage(combinedText, images: allImages, documents: allDocuments))
+            conversationHistory.append(Self.makeUserMessage(text, images: images, documents: documents))
         }
-        pushLiveContext()
     }
 
     /// Builds a user message, attaching image/document content only when present so a plain
