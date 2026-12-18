@@ -5188,9 +5188,15 @@ public actor AgentActor {
         let targetTokens = inputBudget * 7 / 20
         var keptTokens = 0
         var keepFromIndex = conversationHistory.count
+        // A block carried on a kept message survives the prune (the anchors are remapped below), so
+        // it counts against the target with its message.
+        let carriedCharactersByIndex = carriedMemories.upcomingCarriedCharacterCountsByHistoryIndex(
+            history: conversationHistory,
+            historyRewriteCount: historyRewriteCount
+        )
 
         for i in stride(from: conversationHistory.count - 1, through: 1, by: -1) {
-            let msgTokens = conversationHistory[i].estimatedCharacterCount / 3
+            let msgTokens = (conversationHistory[i].estimatedCharacterCount + carriedCharactersByIndex[i, default: 0]) / 3
             if keptTokens + msgTokens > targetTokens {
                 break
             }

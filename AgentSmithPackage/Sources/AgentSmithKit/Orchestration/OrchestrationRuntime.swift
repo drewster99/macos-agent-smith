@@ -3078,6 +3078,11 @@ public actor OrchestrationRuntime {
             return false
         }
         let attachments = await collectTaskAttachments(task)
+        // The worker can be torn down while the attachments load.
+        guard supervisor.agent(id: workerID) != nil else {
+            stopLogger.notice("task briefing for \(task.id.uuidString, privacy: .public) not delivered: worker \(workerID.uuidString, privacy: .public) ended while its attachments loaded")
+            return false
+        }
         await worker.receiveTaskBriefing(
             text,
             attachments: attachments,

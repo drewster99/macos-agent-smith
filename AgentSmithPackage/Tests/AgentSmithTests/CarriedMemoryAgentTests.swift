@@ -250,4 +250,31 @@ struct CarriedMemoryAgentTests {
         #expect(Self.text(last).contains(longMemory))
         #expect(Self.occurrences(of: longMemory, in: second) == 1)
     }
+
+    /// Protects: the sliding prune sizes its kept tail with the blocks carried on it, since a remapped
+    /// block survives the prune.
+    /// Fails if: the prune budgets message text alone, keeps a short message carrying a large block,
+    /// and sends a request still over the threshold it pruned for.
+    @Test("the sliding prune counts carried blocks on the messages it keeps")
+    func slidingPruneCountsCarriedBlocks() async throws {
+        // Budget 2,000 tokens, threshold 1,600 (~4,800 characters), kept-tail target 700 tokens
+        // (~2,100 characters). The short hit message carries a ~3,200-character block; the request
+        // after the last message is ~6,000 characters. Counting text only, the tail from the first
+        // reply fits the target and the block stays, leaving the request over the threshold.
+        let longMemory = "Bastion host notes: " + String(repeating: "x", count: 2_800)
+        let config = ModelConfiguration(name: "test", providerID: "test", modelID: "small", maxOutputTokens: 1_000, maxContextTokens: 3_000)
+        let provider = ScriptedProvider(Self.replies(3))
+        let harness = await Self.makeSmith(provider: provider, memoryText: longMemory, llmConfig: config)
+        await harness.agent.start()
+        try await Self.sendUserMessage("background " + String(repeating: "a", count: 1_000), to: harness, awaitingRequestCount: 1, from: provider)
+        try await Self.sendUserMessage("\(Self.hitWord) now", to: harness, awaitingRequestCount: 2, from: provider)
+        #expect(Self.occurrences(of: longMemory, in: provider.receivedRequests[1]) == 1)
+        try await Self.sendUserMessage("later " + String(repeating: "c", count: 1_900), to: harness, awaitingRequestCount: 3, from: provider)
+        await harness.agent.stop()
+
+        let third = provider.receivedRequests[2]
+        #expect(Self.occurrences(of: "earlier messages were pruned", in: third) == 1)
+        let thresholdCharacters = 1_600 * 3
+        #expect(third.reduce(0) { $0 + Self.text($1).count } <= thresholdCharacters)
+    }
 }
